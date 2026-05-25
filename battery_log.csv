@@ -341,3 +341,4 @@ timestamp,percent,status,plugged_in,seconds_left,power_watts,kb_count,mouse_coun
 2026-05-25 09:30:57,98,charging,True,-1,0,9,1218,0.91,2.69
 2026-05-25 09:31:55,98,charging,True,-1,0,96,1477,0.24,0.2
 2026-05-25 09:31:57,98,charging,True,-1,0,96,1406,0.25,0.2
+2026-05-25 09:32:55,98,charging,True,-1,0,67,1677,0.11,1.34
