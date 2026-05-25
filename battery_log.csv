@@ -385,3 +385,5 @@ timestamp,percent,status,plugged_in,seconds_left,power_watts,kb_count,mouse_coun
 2026-05-25 09:57:14,96,discharging,False,22847,0,15,4403,0.23,0.46
 2026-05-25 09:57:54,96,discharging,False,11917,0,12,4041,0.19,0.42
 2026-05-25 09:57:56,96,discharging,False,11917,0,12,4034,0.19,0.41
+2026-05-25 09:58:14,95,discharging,False,6958,0,20,3399,0.21,0.45
+2026-05-25 09:58:54,95,discharging,False,16252,0,22,3211,0.23,0.36
