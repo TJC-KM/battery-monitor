@@ -143,7 +143,9 @@ LHM_REVIVE_COOLDOWN_SEC = 300
 LHM_TASK_NAME = "LibreHardwareMonitor"
 
 # 低電量 email 警報:每個 threshold 只發一次,直到充電或回升到 25% 才 reset
-LOW_BATT_THRESHOLDS = [20, 15, 10, 5]
+# 最後閾值選 8%(不是 5%):Windows 電源設定 7% 會自動休眠,
+# 系統 OFF 後 pythonw 也會停,5% email 永遠不會發,所以最後警告改在 8%
+LOW_BATT_THRESHOLDS = [20, 15, 10, 8]
 LOW_BATT_RESET_HYSTERESIS_PCT = 5  # 需要回到最高閾值 + 5% (即 25%) 才 reset
 # 高電量 email 提醒:充到 90% 提醒拔電(電池保養),掉到 85% 或拔電才 reset
 HIGH_BATT_THRESHOLD = 90
