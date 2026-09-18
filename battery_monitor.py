@@ -1,178 +1,1144 @@
 """
-電池監測工具 Battery Monitor
-============================
+電池 & 系統監測工具 Battery Monitor
+====================================
 功能：
-1. 每隔指定秒數記錄電池狀態 + 鍵盤滑鼠活動量 + 網路流量到 CSV
-2. 啟動本機 Web Server，開瀏覽器看即時圖表
-3. 定時 git push CSV 到 GitHub，GitHub Pages 儀表板可遠端查看
+1. 定時記錄電池、瓦數、網路流量、CPU/MEM/磁碟到 CSV
+2. 啟動本機 Web Server 提供即時圖表儀表板（支援區網其他電腦存取）
+3. Token 驗證（auth_token.txt），未帶 token 一律 401
 
 用法：
-  python battery_monitor.py                  # 預設每 60 秒記錄，每 5 分鐘推一次 GitHub
-  python battery_monitor.py --interval 30    # 每 30 秒記錄一次
-  python battery_monitor.py --push-interval 10  # 每 10 分鐘推一次 GitHub
-  python battery_monitor.py --no-push        # 不推 GitHub
+  python battery_monitor.py                     # 預設每 60 秒記錄，port 5678
+  python battery_monitor.py --interval 30       # 每 30 秒記錄一次
+  python battery_monitor.py --port 8888         # 指定 port
 
-啟動後：
-  本機：http://localhost:5678
-  遠端：https://TJC-KM.github.io/battery-monitor/
+啟動後會印出兩個 URL：
+  本機：http://localhost:5678/?token=XXX
+  區網：http://192.168.x.x:5678/?token=XXX
 
-需要安裝：pip install psutil pynput
+需要安裝：pip install psutil
 """
 
-import psutil
-import csv
-import os
-import sys
-import json
-import time
 import argparse
-import threading
+import csv
+import ctypes
+import json
+import logging
+import os
+import secrets
+import smtplib
+import socket
+import ssl
 import subprocess
+import sys
+import threading
+import time
 from datetime import datetime
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from email.message import EmailMessage
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+import psutil
+
+# Avoid console flash when our subprocess is launched under pythonw
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 # ============================================================
-# 設定
+# 路徑 / 常數
 # ============================================================
 SCRIPT_DIR = Path(__file__).parent
 CSV_FILE = SCRIPT_DIR / "battery_log.csv"
-CSV_HEADERS = ["timestamp", "percent", "status", "plugged_in", "seconds_left", "power_watts",
-               "kb_count", "mouse_count", "net_sent_mb", "net_recv_mb"]
+APP_CSV_FILE = SCRIPT_DIR / "app_log.csv"
+DASHBOARD_FILE = SCRIPT_DIR / "dashboard.html"
+TOKEN_FILE = SCRIPT_DIR / "auth_token.txt"
+LOG_FILE = SCRIPT_DIR / "battery_monitor.log"
+
+CSV_HEADERS = [
+    "timestamp", "percent", "status", "plugged_in", "seconds_left", "power_watts",
+    "kb_count", "mouse_count", "mouse_click", "mouse_move",
+    "net_sent_mb", "net_recv_mb",
+    "cpu_percent", "mem_percent", "disk_percent",
+    "cpu_freq_mhz", "disk_read_mb", "disk_write_mb", "work_intensity",
+    "hotspot_active", "hotspot_clients",
+    # LibreHardwareMonitor — CPU/SSD/GPU 細部
+    "cpu_package_temp_c", "cpu_package_w", "cpu_platform_w",
+    "cpu_max_clock_mhz", "ssd_temp_c", "gpu_load_pct",
+    # SSD 健康相關 — 都來自 LHM NVMe Health Log
+    "ssd_life_pct", "ssd_used_space_pct", "ssd_data_written_gb",
+    "ssd_power_on_hours",
+    # 電池健康度 = 目前可充飽容量 / 出廠設計容量
+    "battery_health_pct",
+    # Claude.exe 全部 process CPU 加總,正規化到 % of 全部 CPU 容量
+    "claude_cpu_pct",
+    "interval_seconds",
+]
+
+DEFAULT_PORT = 5678
+DOWNSAMPLE_TARGET = 4000
+RAW_RECENT_KEEP = 1500  # 最近 ~25 小時(60s 取樣)永遠保留原始解析度，不抽稀
+# App-level snapshot 每 N 個採樣寫一次(60s × 30 = 30 分鐘)
+APP_SNAPSHOT_EVERY_N_SAMPLES = 30
+APP_TOP_N = 20
+APP_CSV_HEADERS = [
+    "timestamp", "process_name", "instance_count",
+    "cpu_pct", "ram_mb", "est_watts_avg", "conn_count",
+]
+# 工作強度公式門檻（依照功率 plateau 校準）
+DISK_IO_FULL_INTENSITY_MB_PER_SEC = 50.0   # SSD 50 MB/s 合計 ≈ 功率峰值
+NET_IO_FULL_INTENSITY_MB_PER_SEC = 10.0    # WiFi 6 10 MB/s 合計 ≈ 無線電飽和
+LHM_URL = "http://localhost:8085/data.json"
+LHM_TIMEOUT = 2.0
+# Claude Desktop 把每次 API call 的 token usage 寫在這裡的 audit.jsonl 裡。
+# 只在 /api/claude-usage 被打時讀,不在採樣 loop 裡碰,所以零常駐負擔。
+CLAUDE_USAGE_CACHE_TTL_SEC = 60.0
+
+
+def _find_claude_audit_root():
+    """找 Claude Desktop 的 local-agent-mode-sessions 路徑。
+
+    回傳 (resolved_path | None, debug_info_dict)。多種方式試,並用 os.scandir 而非
+    Path.exists() 來繞過某些上下文裡 GetFileAttributes 看不到 AppContainer 標記
+    目錄的問題。
+    """
+    debug = {"env_appdata": os.environ.get("APPDATA"),
+             "env_userprofile": os.environ.get("USERPROFILE"),
+             "path_home": str(Path.home()),
+             "tries": []}
+
+    candidates = []
+    if debug["env_appdata"]:
+        candidates.append(Path(debug["env_appdata"]) / "Claude" / "local-agent-mode-sessions")
+    if debug["env_userprofile"]:
+        candidates.append(Path(debug["env_userprofile"]) / "AppData" / "Roaming" / "Claude" / "local-agent-mode-sessions")
+    candidates.append(Path.home() / "AppData" / "Roaming" / "Claude" / "local-agent-mode-sessions")
+
+    for p in candidates:
+        try_info = {"path": str(p)}
+        try:
+            try_info["exists"] = p.exists()
+        except Exception as e:
+            try_info["exists_err"] = repr(e)
+        # 用 scandir 看「parent 列得出 Claude 嗎」+「能不能 stat 它」
+        try:
+            parent = p.parent  # ...Claude
+            try_info["parent_in_roaming"] = "Claude" in os.listdir(str(parent.parent))
+        except Exception as e:
+            try_info["listdir_err"] = repr(e)
+        try:
+            st = os.stat(str(p))
+            try_info["stat_ok"] = True
+        except Exception as e:
+            try_info["stat_err"] = repr(e)
+        debug["tries"].append(try_info)
+        if try_info.get("exists") or try_info.get("stat_ok"):
+            log.info(f"Claude audit root found: {p}")
+            return p, debug
+
+    log.warning(f"Claude audit root not found. debug: {debug}")
+    return None, debug
+# LHM self-healing 參數 — 連續 3 筆讀不到就 kick 排程任務重啟,5 分鐘 cooldown 防止連鎖重啟
+LHM_FAIL_THRESHOLD = 3
+LHM_REVIVE_COOLDOWN_SEC = 300
+LHM_TASK_NAME = "LibreHardwareMonitor"
+
+# 低電量 email 警報:每個 threshold 只發一次,直到充電或回升到 25% 才 reset
+LOW_BATT_THRESHOLDS = [20, 15, 10, 5]
+LOW_BATT_RESET_HYSTERESIS_PCT = 5  # 需要回到最高閾值 + 5% (即 25%) 才 reset
+# 高電量 email 提醒:充到 90% 提醒拔電(電池保養),掉到 85% 或拔電才 reset
+HIGH_BATT_THRESHOLD = 90
+HIGH_BATT_RESET_HYSTERESIS_PCT = 5  # 需要掉到 90 - 5 = 85% 才 reset
+EMAIL_CONFIG_FILE = SCRIPT_DIR / "email_config.json"
+TUNNEL_URL_FILE = SCRIPT_DIR / "tunnel_url.txt"
 
 # ============================================================
-# 鍵盤滑鼠活動計數器
+# Logging（rotating file + stderr）
 # ============================================================
-kb_counter = 0
-mouse_counter = 0
-input_lock = threading.Lock()
-
-def start_input_listeners():
-    global kb_counter, mouse_counter
-    try:
-        from pynput import keyboard, mouse
-
-        def on_key_press(key):
-            global kb_counter
-            with input_lock:
-                kb_counter += 1
-
-        def on_click(x, y, button, pressed):
-            global mouse_counter
-            if pressed:
-                with input_lock:
-                    mouse_counter += 1
-
-        def on_scroll(x, y, dx, dy):
-            global mouse_counter
-            with input_lock:
-                mouse_counter += 1
-
-        def on_move(x, y):
-            global mouse_counter
-            with input_lock:
-                mouse_counter += 1
-
-        kb_listener = keyboard.Listener(on_press=on_key_press)
-        kb_listener.daemon = True
-        kb_listener.start()
-
-        mouse_listener = mouse.Listener(on_click=on_click, on_scroll=on_scroll, on_move=on_move)
-        mouse_listener.daemon = True
-        mouse_listener.start()
-
-        print("⌨️  鍵盤/滑鼠活動監聽已啟動")
-        return True
-    except ImportError:
-        print("⚠️  pynput 未安裝，活動監測停用（pip install pynput）")
-        return False
-
-def get_and_reset_input_counts():
-    global kb_counter, mouse_counter
-    with input_lock:
-        kb = kb_counter
-        ms = mouse_counter
-        kb_counter = 0
-        mouse_counter = 0
-    return kb, ms
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    handlers=[
+        RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
+)
+log = logging.getLogger("battery")
 
 # ============================================================
-# 網路流量追蹤
+# Auth token（首次執行自動產生）
+# ============================================================
+def _load_or_create_token() -> str:
+    if TOKEN_FILE.exists():
+        existing = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
+    token = secrets.token_urlsafe(16)
+    TOKEN_FILE.write_text(token, encoding="utf-8")
+    return token
+
+AUTH_TOKEN = _load_or_create_token()
+
+# ============================================================
+# 網路流量（與上次差值）
 # ============================================================
 _last_net = psutil.net_io_counters()
-_last_net_time = time.time()
 
 def get_and_reset_net_usage():
-    global _last_net, _last_net_time
+    global _last_net
     current = psutil.net_io_counters()
-    sent_mb = round((current.bytes_sent - _last_net.bytes_sent) / 1024 / 1024, 2)
-    recv_mb = round((current.bytes_recv - _last_net.bytes_recv) / 1024 / 1024, 2)
+    sent_mb = max(0.0, round((current.bytes_sent - _last_net.bytes_sent) / 1024 / 1024, 2))
+    recv_mb = max(0.0, round((current.bytes_recv - _last_net.bytes_recv) / 1024 / 1024, 2))
     _last_net = current
-    _last_net_time = time.time()
     return sent_mb, recv_mb
 
 # ============================================================
-# 電池資料讀取
+# 磁碟 I/O（與上次差值，MB）
 # ============================================================
-def get_battery_info() -> dict:
+_last_disk = psutil.disk_io_counters()
+
+def get_and_reset_disk_io():
+    global _last_disk
+    current = psutil.disk_io_counters()
+    if current is None or _last_disk is None:
+        _last_disk = current
+        return 0.0, 0.0
+    read_mb = max(0.0, round((current.read_bytes - _last_disk.read_bytes) / 1024 / 1024, 2))
+    write_mb = max(0.0, round((current.write_bytes - _last_disk.write_bytes) / 1024 / 1024, 2))
+    _last_disk = current
+    return read_mb, write_mb
+
+# ============================================================
+# 電池瓦數 (Windows: CallNtPowerInformation)
+# ============================================================
+class _SystemBatteryState(ctypes.Structure):
+    _fields_ = [
+        ("AcOnLine", ctypes.c_ubyte),
+        ("BatteryPresent", ctypes.c_ubyte),
+        ("Charging", ctypes.c_ubyte),
+        ("Discharging", ctypes.c_ubyte),
+        ("Spare1", ctypes.c_ubyte * 3),
+        ("Tag", ctypes.c_ulong),
+        ("MaxCapacity", ctypes.c_ulong),
+        ("RemainingCapacity", ctypes.c_ulong),
+        ("Rate", ctypes.c_long),  # mW; negative=discharging
+        ("EstimatedTime", ctypes.c_ulong),
+        ("DefaultAlert1", ctypes.c_ulong),
+        ("DefaultAlert2", ctypes.c_ulong),
+    ]
+
+def _watts_from_sbs() -> float:
+    """Legacy fast path: SystemBatteryState.Rate (works on most laptops, broken
+    on some Dell models during charging — see debug_watts.py)."""
+    try:
+        sbs = _SystemBatteryState()
+        ret = ctypes.windll.powrprof.CallNtPowerInformation(
+            5, None, 0, ctypes.byref(sbs), ctypes.sizeof(sbs)
+        )
+        if ret == 0:
+            rate = abs(sbs.Rate)
+            if 0 < rate < 200000:
+                return round(rate / 1000, 1)
+        return 0.0
+    except Exception:
+        return 0.0
+
+
+_QUERY_WINDOWS_STATE_PS = r"""
+$battery = Get-CimInstance -Namespace root\wmi -ClassName BatteryStatus -ErrorAction SilentlyContinue | Select-Object -First 1 Charging,Discharging,ChargeRate,DischargeRate,RemainingCapacity
+$bfull = Get-CimInstance -Namespace root\wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1 FullChargedCapacity
+$hotspot = $null
+try {
+    $null = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
+    $null = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
+    $profile = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
+    if ($profile) {
+        $mgr = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($profile)
+        $hotspot = @{state=[string]$mgr.TetheringOperationalState; clients=[int]$mgr.ClientCount; max_clients=[int]$mgr.MaxClientCount}
+    }
+} catch {}
+@{battery=$battery; full_charged=$bfull; hotspot=$hotspot} | ConvertTo-Json -Depth 5 -Compress
+"""
+
+
+def _detect_battery_design_capacity_mwh() -> int:
+    """Read Win32_PortableBattery.DesignCapacity once at startup (mWh, constant)."""
+    if os.name != "nt":
+        return 0
+    try:
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command",
+             "(Get-CimInstance Win32_PortableBattery | Select-Object -First 1).DesignCapacity"],
+            text=True, encoding="utf-8", timeout=5,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        return int(out.strip())
+    except Exception:
+        return 0
+
+
+_BATTERY_DESIGN_CAPACITY_MWH = _detect_battery_design_capacity_mwh()
+
+
+def _query_windows_state() -> dict:
+    """Combined query: battery state + battery full-charged capacity + hotspot
+    state via a single PowerShell call.
+
+    Returns {"battery": dict|None, "full_charged": int|None, "hotspot": dict|None}.
+    ~150-300ms latency per call.
+    """
+    empty = {"battery": None, "full_charged": None, "hotspot": None}
+    if os.name != "nt":
+        return empty
+    try:
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", _QUERY_WINDOWS_STATE_PS],
+            text=True, encoding="utf-8", timeout=8,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        data = json.loads(out.strip()) if out.strip() else {}
+        if not isinstance(data, dict):
+            return empty
+        battery = data.get("battery")
+        if isinstance(battery, list):
+            battery = battery[0] if battery else None
+        fc = data.get("full_charged")
+        if isinstance(fc, list):
+            fc = fc[0] if fc else None
+        fc_val = None
+        if isinstance(fc, dict):
+            fc_val = fc.get("FullChargedCapacity")
+        return {"battery": battery, "full_charged": fc_val, "hotspot": data.get("hotspot")}
+    except Exception:
+        return empty
+
+
+# State for capacity-delta watts calculation
+_last_capacity_mwh: int | None = None
+_last_capacity_time: float | None = None
+
+
+def _compute_watts(battery_data) -> float:
+    """Compute current battery power flow in W (always positive).
+
+    Priority (do NOT take max — the capacity-delta is quantization-noisy and
+    over-reports by 1-2W; only use it when the instantaneous reading failed):
+      1. WMI ChargeRate / DischargeRate — instantaneous, accurate when non-zero.
+         DischargeRate is reliable while on battery; ChargeRate works mid-charge.
+      2. ΔRemainingCapacity / Δt — fallback ONLY when instantaneous is ~0
+         (this Dell reports ChargeRate≈0 near full / just-plugged).
+      3. SystemBatteryState.Rate — last resort if WMI returned nothing.
+    """
+    global _last_capacity_mwh, _last_capacity_time
+
+    if os.name != "nt":
+        return 0.0
+
+    if not battery_data:
+        return _watts_from_sbs()
+
+    charge_rate = int(battery_data.get("ChargeRate") or 0)
+    discharge_rate = int(battery_data.get("DischargeRate") or 0)
+    instantaneous_mw = max(charge_rate, discharge_rate)
+
+    # Always advance the capacity-delta state so the fallback stays warm.
+    cap = int(battery_data.get("RemainingCapacity") or 0)
+    now = time.time()
+    delta_mw = 0.0
+    if _last_capacity_mwh is not None and _last_capacity_time is not None:
+        dt_sec = now - _last_capacity_time
+        if dt_sec > 0 and cap > 0:
+            dcap_mwh = abs(cap - _last_capacity_mwh)
+            delta_mw = dcap_mwh * 3600.0 / dt_sec
+    _last_capacity_mwh = cap
+    _last_capacity_time = now
+
+    # Prefer the instantaneous reading; fall back to capacity-delta only when
+    # instantaneous is ~0 (broken ChargeRate on this Dell while charging).
+    if instantaneous_mw > 0:
+        chosen_mw = instantaneous_mw
+    else:
+        chosen_mw = delta_mw
+
+    if 0 < chosen_mw < 200000:
+        return round(chosen_mw / 1000, 1)
+
+    sbs_w = _watts_from_sbs()
+    if sbs_w > 0:
+        return sbs_w
+    return 0.0
+
+# ============================================================
+# 系統資源（CPU / MEM / 頻率）
+# ============================================================
+def _detect_cpu_base_mhz() -> float:
+    """取 CPU base clock（MHz）作為 freq weighting 的基準。
+
+    psutil.cpu_freq().max 在 Windows 上常常等於 current（不可靠），
+    所以改用 Win32_Processor.MaxClockSpeed（這個欄位是 base clock，
+    通常 ~2000 MHz）。Boost 時 current > base，freq_ratio 可以 > 1，
+    讓 boost 狀態反映在 intensity 上。
+    """
+    if os.name == "nt":
+        try:
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command",
+                 "(Get-CimInstance Win32_Processor | Select-Object -First 1).MaxClockSpeed"],
+                text=True, encoding="utf-8", timeout=5,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            v = float(out.strip())
+            if v > 0:
+                return v
+        except Exception:
+            pass
+    try:
+        v = float(psutil.cpu_freq().max or 0)
+        if v > 0:
+            return v
+    except Exception:
+        pass
+    return 2400.0  # 合理 fallback
+
+_CPU_BASE_MHZ = _detect_cpu_base_mhz()
+log.info(f"CPU base clock detected: {_CPU_BASE_MHZ:.0f} MHz (used as freq weighting reference)")
+
+def get_system_metrics():
+    cpu = psutil.cpu_percent(interval=None)
+    mem = psutil.virtual_memory().percent
+    try:
+        freq = psutil.cpu_freq()
+        freq_mhz = float(freq.current) if freq else 0.0
+    except Exception:
+        freq_mhz = 0.0
+    return cpu, mem, freq_mhz
+
+# 先呼叫一次以建立 cpu_percent 的基準（否則第一次回 0.0）
+psutil.cpu_percent(interval=None)
+
+
+# ============================================================
+# LibreHardwareMonitor HTTP client
+# ============================================================
+import urllib.request as _urlreq
+import urllib.error as _urlerr
+
+
+def _flatten_lhm_sensors(node, path=""):
+    """Walk LHM sensor tree, return {path: value_string} for leaf sensors."""
+    out = {}
+    name = node.get("Text", "")
+    full = f"{path}/{name}" if path else name
+    children = node.get("Children", [])
+    if not children:
+        v = node.get("Value", "")
+        if v:
+            out[full] = v
+    else:
+        for c in children:
+            out.update(_flatten_lhm_sensors(c, full))
+    return out
+
+
+def _lhm_value(v: str) -> float:
+    """Parse '47.0 °C' or '6.9 W' to float."""
+    try:
+        return float(v.split()[0])
+    except (ValueError, IndexError):
+        return 0.0
+
+
+def get_lhm_metrics() -> dict:
+    """Fetch LibreHardwareMonitor sensors. Returns zeros if LHM is unreachable."""
+    blank = {
+        "cpu_package_temp_c": 0.0, "cpu_package_w": 0.0, "cpu_platform_w": 0.0,
+        "cpu_max_clock_mhz": 0.0, "ssd_temp_c": 0.0, "gpu_load_pct": 0.0,
+        "ssd_life_pct": 0.0, "ssd_used_space_pct": 0.0,
+        "ssd_data_written_gb": 0.0, "ssd_power_on_hours": 0.0,
+    }
+    try:
+        with _urlreq.urlopen(LHM_URL, timeout=LHM_TIMEOUT) as r:
+            data = json.load(r)
+    except (_urlerr.URLError, OSError, ValueError):
+        return blank
+
+    sensors = _flatten_lhm_sensors(data)
+
+    def first(*subs):
+        for p, v in sensors.items():
+            if all(s in p for s in subs):
+                return _lhm_value(v)
+        return 0.0
+
+    # Highest active core clock across all P-cores / E-cores
+    max_clock = 0.0
+    for p, v in sensors.items():
+        if "/Clocks/" in p and ("P-Core" in p or "E-Core" in p):
+            f = _lhm_value(v)
+            if f > max_clock:
+                max_clock = f
+
+    return {
+        "cpu_package_temp_c": first("/Temperatures/CPU Package"),
+        "cpu_package_w": first("/Powers/CPU Package"),
+        "cpu_platform_w": first("/Powers/CPU Platform"),
+        "cpu_max_clock_mhz": max_clock,
+        "ssd_temp_c": first("Composite Temperature"),
+        "gpu_load_pct": first("GPU", "/Load/D3D 3D"),
+        # SSD 健康(NVMe Health Log,經 LHM 解析)
+        # Life = 100 - Percentage Used,我們直接取 LHM 算好的
+        "ssd_life_pct": first("/Levels/Life"),
+        "ssd_used_space_pct": first("/Load/Used Space"),
+        "ssd_data_written_gb": first("/Data/Data Written"),
+        "ssd_power_on_hours": first("/Factors/Power On Hours"),
+    }
+
+
+# ============================================================
+# LHM self-healing — 偵測 LHM HTTP 死掉,自動 kick 排程任務重啟
+# ============================================================
+_lhm_consecutive_failures = 0
+_lhm_last_revive_attempt = 0.0
+
+
+def _is_lhm_process_alive() -> bool:
+    """便宜判斷:LibreHardwareMonitor.exe 是不是還在 process 列表。"""
+    try:
+        for p in psutil.process_iter(['name']):
+            if (p.info.get('name') or '').lower() == 'librehardwaremonitor.exe':
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def maybe_revive_lhm(lhm_metrics: dict) -> None:
+    """LHM API 連續 N 筆讀不到就 kick 一次排程任務。三道保險避免亂重啟:
+      1. 要連續 LHM_FAIL_THRESHOLD 次都讀不到,單次 0 不算
+      2. 兩次 revive 之間至少 LHM_REVIVE_COOLDOWN_SEC 秒間隔(防死循環)
+      3. process 還活著就不重啟 (API 暫時 hiccup 不要再開一個 instance 搶 port)
+    """
+    global _lhm_consecutive_failures, _lhm_last_revive_attempt
+
+    blank = (lhm_metrics["cpu_package_temp_c"] == 0
+             and lhm_metrics["cpu_package_w"] == 0)
+
+    if not blank:
+        if _lhm_consecutive_failures > 0:
+            log.info(f"LHM recovered after {_lhm_consecutive_failures} blank sample(s)")
+        _lhm_consecutive_failures = 0
+        return
+
+    _lhm_consecutive_failures += 1
+    if _lhm_consecutive_failures < LHM_FAIL_THRESHOLD:
+        return
+
+    now = time.time()
+    if now - _lhm_last_revive_attempt < LHM_REVIVE_COOLDOWN_SEC:
+        return  # cooldown 中,不重複 kick
+
+    if _is_lhm_process_alive():
+        # process 在但 API silent → 短暫掛掉,給它一輪再看
+        log.info(f"LHM API silent x{_lhm_consecutive_failures} but process alive, skip revive")
+        return
+
+    log.warning(f"LHM dead x{_lhm_consecutive_failures} samples, triggering scheduled task")
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             f"Start-ScheduledTask -TaskName '{LHM_TASK_NAME}'"],
+            timeout=8, creationflags=_CREATE_NO_WINDOW, check=False,
+        )
+        _lhm_last_revive_attempt = now
+        log.info("LHM scheduled task triggered for revive")
+    except Exception as e:
+        log.exception(f"LHM revive call failed: {e}")
+
+
+# ============================================================
+# 低電量 email 警報 — 20/15/10/5% 各觸發一次,充電或回到 25% 才 reset
+# ============================================================
+_low_batt_alerts_fired: set[int] = set()
+
+
+def _send_email_alert(subject: str, body: str) -> None:
+    """SMTP 發信(阻塞式)— 只在 _send_email_alert_bg 的 daemon thread 裡跑,不會卡採樣。"""
+    if not EMAIL_CONFIG_FILE.exists():
+        log.warning(f"email_config.json 不存在 ({EMAIL_CONFIG_FILE}),跳過 email alert")
+        return
+    try:
+        cfg = json.loads(EMAIL_CONFIG_FILE.read_text(encoding="utf-8"))
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = cfg["from_address"]
+        msg["To"] = cfg["to_address"]
+        msg.set_content(body)
+        ctx = ssl.create_default_context()
+        with smtplib.SMTP(cfg["smtp_host"], int(cfg["smtp_port"]), timeout=15) as s:
+            s.starttls(context=ctx)
+            s.login(cfg["smtp_user"], cfg["smtp_password"])
+            s.send_message(msg)
+        log.info(f"📧 email sent: {subject}")
+    except Exception as e:
+        log.exception(f"email send failed: {e}")
+
+
+def _send_email_alert_bg(subject: str, body: str) -> None:
+    """Fire-and-forget email send — 不會 block 採樣 loop。"""
+    threading.Thread(target=_send_email_alert, args=(subject, body), daemon=True).start()
+
+
+def _dashboard_url_block() -> str:
+    """回傳含 tunnel URL 的 email 尾段。沒 tunnel_url.txt 時就 fallback local URL。"""
+    if TUNNEL_URL_FILE.exists():
+        try:
+            url = TUNNEL_URL_FILE.read_text(encoding="utf-8").strip().lstrip("﻿")
+            if url:
+                return f"\n🔗 儀表板連結(可從手機打開,含 token):\n{url}\n"
+        except Exception:
+            pass
+    return f"\n🔗 儀表板(限本機):\nhttp://localhost:{DEFAULT_PORT}/?token={AUTH_TOKEN}\n"
+
+
+def maybe_send_low_battery_alert(info: dict) -> None:
+    """每個 threshold(20/15/10/5%)在一個放電週期內只發一封 email。
+
+    reset 條件:
+      1. 接上電源(plugged_in=True)
+      2. 電池回到 max(threshold) + 5% 即 25% 以上(hysteresis 防止在 20% 附近震盪重複 fire)
+    """
+    global _low_batt_alerts_fired
+
+    percent = info.get("percent", -1)
+    plugged = info.get("plugged_in", False)
+    status = info.get("status", "")
+    seconds_left = info.get("seconds_left", -1)
+
+    if percent < 0:
+        return  # no battery info
+
+    # Reset:接電或回升到安全區
+    if plugged:
+        if _low_batt_alerts_fired:
+            log.info(f"接上電源,reset 低電量警報(先前 fired: {sorted(_low_batt_alerts_fired)})")
+            _low_batt_alerts_fired.clear()
+        return
+    if percent >= max(LOW_BATT_THRESHOLDS) + LOW_BATT_RESET_HYSTERESIS_PCT:
+        if _low_batt_alerts_fired:
+            log.info(f"電池回到 {percent}%,reset 低電量警報(先前 fired: {sorted(_low_batt_alerts_fired)})")
+            _low_batt_alerts_fired.clear()
+        return
+
+    # 僅在真的放電時 fire
+    if status != "discharging":
+        return
+
+    # 找最高「還沒 fire、已經跨過」的 threshold
+    for threshold in sorted(LOW_BATT_THRESHOLDS, reverse=True):
+        if percent <= threshold and threshold not in _low_batt_alerts_fired:
+            time_left_str = ""
+            if seconds_left > 0:
+                mins = seconds_left // 60
+                if mins < 60:
+                    time_left_str = f",預估剩餘 {mins} 分鐘"
+                else:
+                    time_left_str = f",預估剩餘 {mins // 60} 小時 {mins % 60} 分鐘"
+            subject = f"⚠️ 電池 {percent}%(低於 {threshold}%)"
+            body = (
+                f"你的電池目前 {percent}%,已跨過 {threshold}% 警戒線{time_left_str}。\n\n"
+                f"狀態:放電中\n\n"
+                f"下一個警戒:"
+                f"{next((t for t in sorted(LOW_BATT_THRESHOLDS) if t < threshold), '(無 — 這是最後一個警戒)')}%\n"
+                + _dashboard_url_block() +
+                f"\n—\n(這封信由 battery_monitor.py 自動於閾值 {threshold}% 觸發)"
+            )
+            _send_email_alert_bg(subject, body)
+            _low_batt_alerts_fired.add(threshold)
+            log.info(f"⚠️ 低電量警報:{percent}% (threshold {threshold}%),email 已排入 background 發送")
+            break
+
+
+# ============================================================
+# 高電量 email 提醒 — 充到 90% 提醒拔電(避免長期高電量傷電池)
+# ============================================================
+_high_batt_alert_fired: bool = False
+
+
+def maybe_send_high_battery_alert(info: dict) -> None:
+    """充電到 90% 發一次提醒。掉到 85% 或拔電才 reset,避免在 90% 附近震盪重複發。"""
+    global _high_batt_alert_fired
+
+    percent = info.get("percent", -1)
+    plugged = info.get("plugged_in", False)
+
+    if percent < 0:
+        return
+
+    # Reset:拔電或掉到警戒線 - 5% 以下
+    if not plugged:
+        if _high_batt_alert_fired:
+            log.info(f"拔電,reset 高電量提醒")
+            _high_batt_alert_fired = False
+        return
+    if percent < HIGH_BATT_THRESHOLD - HIGH_BATT_RESET_HYSTERESIS_PCT:
+        if _high_batt_alert_fired:
+            log.info(f"電池 {percent}% 回到警戒線下,reset 高電量提醒")
+            _high_batt_alert_fired = False
+        return
+
+    # Fire:插電且到達閾值,且尚未 fire 過
+    if percent >= HIGH_BATT_THRESHOLD and not _high_batt_alert_fired:
+        subject = f"🔌 電池 {percent}%,該拔電了"
+        body = (
+            f"你的電池目前 {percent}%,已達 {HIGH_BATT_THRESHOLD}% 提醒線。\n\n"
+            f"狀態:充電中\n\n"
+            f"長期把鋰電池放在 90-100% 會加速容量衰退。建議:\n"
+            f"  • 拔掉充電器,讓它自然放電到 80% 以下\n"
+            f"  • 或用智慧插座設定「達 80% 斷電、20% 通電」自動循環\n"
+            + _dashboard_url_block() +
+            f"\n—\n(這封信由 battery_monitor.py 自動於 {HIGH_BATT_THRESHOLD}% 觸發,\n"
+            f" 掉回 {HIGH_BATT_THRESHOLD - HIGH_BATT_RESET_HYSTERESIS_PCT}% 或拔電後才會再發下一次)"
+        )
+        _send_email_alert_bg(subject, body)
+        _high_batt_alert_fired = True
+        log.info(f"🔌 高電量提醒:{percent}% (threshold {HIGH_BATT_THRESHOLD}%),email 已排入 background 發送")
+
+
+# ============================================================
+# Claude process activity tracker
+# ============================================================
+_CPU_COUNT_LOGICAL = psutil.cpu_count(logical=True) or 1
+_claude_process_cache: dict[int, psutil.Process] = {}
+
+
+def get_claude_cpu_pct() -> float:
+    """所有 claude.exe process 的 CPU% 加總,normalize 成「佔總 CPU 容量的 %」(0-100)。
+
+    用 psutil.Process.cpu_percent(interval=None) 算 since-last-call 的 delta,
+    所以要維護 process 物件 cache,新加入的 PID 該回合貢獻 0(沒 baseline),
+    下回合才算真實值。退出的 PID 從 cache 清掉,避免吃記憶體。
+    """
+    global _claude_process_cache
+    try:
+        current_pids = set()
+        total = 0.0
+        for proc in psutil.process_iter(['pid', 'name']):
+            try:
+                name = (proc.info.get('name') or '').lower()
+                if 'claude' not in name:
+                    continue
+                pid = proc.info['pid']
+                current_pids.add(pid)
+                cached = _claude_process_cache.get(pid)
+                if cached is None:
+                    p = psutil.Process(pid)
+                    p.cpu_percent(interval=None)  # 第一次回 0,當作 baseline
+                    _claude_process_cache[pid] = p
+                else:
+                    total += cached.cpu_percent(interval=None)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        # GC 已退出的 PID
+        for pid in list(_claude_process_cache.keys()):
+            if pid not in current_pids:
+                del _claude_process_cache[pid]
+        # cpu_percent 是 0-100*core,除以核心數 normalize 成「總體佔比」
+        return round(total / _CPU_COUNT_LOGICAL, 1)
+    except Exception:
+        return 0.0
+
+
+# 啟動就 prime 一次,下回合才有 baseline 可比
+get_claude_cpu_pct()
+
+
+# ============================================================
+# App-level snapshot — 每 30 分鐘記一次 top N process 的 CPU/RAM/連線
+# ============================================================
+_app_process_cache: dict[int, psutil.Process] = {}
+_SYSTEM_PROCESS_NAMES = {
+    "system", "idle", "system idle process", "registry", "memory compression",
+    "secure system", "smss", "csrss", "wininit", "services", "lsass", "winlogon",
+    "fontdrvhost", "dwm", "ctfmon", "sihost", "spoolsv",
+}
+
+
+def get_app_snapshot(avg_soc_w: float) -> list[dict]:
+    """所有 process 的 since-last-call CPU%、目前 RAM、連線數,
+    依 process 名稱聚合(同名多 instance 加總),取 CPU 前 N 名。
+
+    est_watts_avg = (process CPU 佔比) × avg_soc_w
+      avg_soc_w 應該是「**這 30 分鐘 SoC 平均瓦數**」(monitor_loop rolling 平均),
+      不要傳瞬間值,不然會嚴重低估(CPU burst 完馬上 idle,瞬間 W 通常很小)。
+    區間累積電量(Wh)= est_watts_avg × (interval / 3600),由 dashboard 端算。
+    """
+    global _app_process_cache
+
+    procs_info = []
+    current_pids = set()
+    for proc in psutil.process_iter(['pid', 'name']):
+        try:
+            pid = proc.info['pid']
+            name = (proc.info.get('name') or '').lower()
+            if name.endswith('.exe'):
+                name = name[:-4]
+            if not name or name in _SYSTEM_PROCESS_NAMES:
+                continue
+            current_pids.add(pid)
+            cached = _app_process_cache.get(pid)
+            if cached is None:
+                p = psutil.Process(pid)
+                p.cpu_percent(interval=None)  # prime baseline
+                _app_process_cache[pid] = p
+                cpu = 0.0
+                ram = p.memory_info().rss / 1024 / 1024
+            else:
+                cpu = cached.cpu_percent(interval=None)
+                ram = cached.memory_info().rss / 1024 / 1024
+            procs_info.append((pid, name, cpu, ram))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    # GC dead PIDs
+    for pid in list(_app_process_cache.keys()):
+        if pid not in current_pids:
+            del _app_process_cache[pid]
+
+    # 算每個 pid 的對外連線數(一次性 net_connections 呼叫,快)
+    conn_by_pid: dict[int, int] = {}
+    try:
+        for c in psutil.net_connections(kind='inet'):
+            if c.status == 'ESTABLISHED' and c.pid:
+                conn_by_pid[c.pid] = conn_by_pid.get(c.pid, 0) + 1
+    except (psutil.AccessDenied, PermissionError):
+        pass
+
+    # 依 process 名聚合
+    by_name: dict[str, dict] = {}
+    for pid, name, cpu, ram in procs_info:
+        d = by_name.setdefault(name, {"cpu": 0.0, "ram": 0.0, "count": 0, "conn": 0})
+        d["cpu"] += cpu
+        d["ram"] += ram
+        d["count"] += 1
+        d["conn"] += conn_by_pid.get(pid, 0)
+
+    total_cpu_raw = sum(d["cpu"] for d in by_name.values())
+
+    rows = []
+    for name, d in by_name.items():
+        # CPU% 正規化:psutil 給的是「相對於單一核心」的 %,除以核心數變成「總 CPU 容量的 %」
+        cpu_norm = d["cpu"] / _CPU_COUNT_LOGICAL
+        if total_cpu_raw > 0 and avg_soc_w > 0:
+            est_w = (d["cpu"] / total_cpu_raw) * avg_soc_w
+        else:
+            est_w = 0.0
+        rows.append({
+            "process_name": name,
+            "instance_count": d["count"],
+            "cpu_pct": round(cpu_norm, 2),
+            "ram_mb": round(d["ram"], 1),
+            "est_watts_avg": round(est_w, 2),
+            "conn_count": d["conn"],
+        })
+
+    rows.sort(key=lambda r: -r["cpu_pct"])
+    rows = rows[:APP_TOP_N]
+
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for r in rows:
+        r["timestamp"] = ts
+    return rows
+
+
+def append_app_csv(rows: list[dict]) -> None:
+    if not rows:
+        return
+    is_new = not APP_CSV_FILE.exists()
+    with open(APP_CSV_FILE, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=APP_CSV_HEADERS)
+        if is_new:
+            w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in APP_CSV_HEADERS})
+
+
+# Prime app cache 一次,下次半小時後才有真實 delta 可比
+get_app_snapshot(0.0)
+_app_sample_counter = 0
+# 累積 30 分鐘 window 內的 SoC platform W 樣本 → 算平均後攤給 app
+# (用 platform 而非 package,含 RAM/IO/VR loss,更接近真實 SoC 耗能)
+_soc_w_sum: float = 0.0
+_soc_w_count: int = 0
+
+
+# ============================================================
+# Claude Desktop token usage parser — on-demand only,零常駐負擔
+# 只在 /api/claude-usage 端點被呼叫時跑;mtime + TTL cache 雙重保險
+# ============================================================
+_claude_usage_cache: dict | None = None
+_claude_usage_cache_sig: tuple = ()
+_claude_usage_cache_time: float = 0.0
+
+
+def get_claude_token_usage() -> dict:
+    """從 Claude Desktop 的 audit.jsonl 集合解析 token 用量。
+
+    重點:
+      - 只讀,不寫,不註冊任何背景任務
+      - cache 策略:60 秒內直接 return,超過才檢查 mtime 簽章,簽章一樣也直接 return
+      - 真正解析只發生在「有新 audit log 寫入」之後第一次 /api/claude-usage 呼叫
+    """
+    global _claude_usage_cache, _claude_usage_cache_sig, _claude_usage_cache_time
+
+    audit_root, debug = _find_claude_audit_root()
+    if audit_root is None:
+        return {"per_day": [], "per_model": {}, "totals": {},
+                "files_found": 0, "note": "Claude Desktop audit folder not found",
+                "debug": debug}
+
+    now = time.time()
+    if _claude_usage_cache and (now - _claude_usage_cache_time) < CLAUDE_USAGE_CACHE_TTL_SEC:
+        return _claude_usage_cache
+
+    try:
+        files = list(audit_root.rglob("audit.jsonl"))
+    except Exception as e:
+        return {"per_day": [], "per_model": {}, "totals": {}, "files_found": 0,
+                "note": f"rglob failed: {e!r}", "debug": debug}
+
+    sig = tuple((str(f), f.stat().st_mtime) for f in sorted(files, key=str))
+    if sig == _claude_usage_cache_sig and _claude_usage_cache:
+        _claude_usage_cache_time = now
+        return _claude_usage_cache
+
+    per_day: dict[str, dict] = {}
+    per_model: dict[str, dict] = {}
+    total = {"calls": 0, "input": 0, "output": 0, "cache_create": 0, "cache_read": 0}
+
+    def _zero():
+        return {"calls": 0, "input": 0, "output": 0, "cache_create": 0, "cache_read": 0}
+
+    for f in files:
+        try:
+            with open(f, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if "input_tokens" not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    msg = obj.get("message") or {}
+                    usage = msg.get("usage")
+                    if not usage:
+                        continue
+                    ts = obj.get("_audit_timestamp", "")
+                    if not ts:
+                        continue
+                    date = ts[:10]
+                    model = msg.get("model") or "unknown"
+                    i  = int(usage.get("input_tokens") or 0)
+                    o  = int(usage.get("output_tokens") or 0)
+                    cc = int(usage.get("cache_creation_input_tokens") or 0)
+                    cr = int(usage.get("cache_read_input_tokens") or 0)
+
+                    d = per_day.setdefault(date, _zero())
+                    d["calls"] += 1; d["input"] += i; d["output"] += o
+                    d["cache_create"] += cc; d["cache_read"] += cr
+
+                    m = per_model.setdefault(model, _zero())
+                    m["calls"] += 1; m["input"] += i; m["output"] += o
+                    m["cache_create"] += cc; m["cache_read"] += cr
+
+                    total["calls"] += 1; total["input"] += i; total["output"] += o
+                    total["cache_create"] += cc; total["cache_read"] += cr
+        except Exception:
+            log.exception(f"audit.jsonl parse failed: {f}")
+            continue
+
+    result = {
+        "per_day": sorted(
+            [dict(date=k, **v) for k, v in per_day.items()],
+            key=lambda r: r["date"],
+        ),
+        "per_model": per_model,
+        "totals": total,
+        "files_found": len(files),
+    }
+    _claude_usage_cache = result
+    _claude_usage_cache_sig = sig
+    _claude_usage_cache_time = now
+    log.info(f"📊 Claude usage parsed: {total['calls']} calls, "
+             f"{(total['input']+total['output']+total['cache_create']+total['cache_read'])/1_000_000:.1f} M tokens")
+    return result
+
+
+# Auto-calibrating boost-clock max: tracks highest observed CPU clock for freq weighting.
+_observed_max_clock_mhz = 0.0
+
+
+def compute_work_intensity(cpu_pct: float, cpu_freq_mhz: float,
+                           disk_read_mb: float, disk_write_mb: float,
+                           net_sent_mb: float, net_recv_mb: float,
+                           interval_seconds: int,
+                           lhm_max_clock_mhz: float = 0.0) -> float:
+    """工作強度 0-100，依「純物理」功率比例加權。
+
+    公式：0.80 × CPU + 0.13 × 磁碟 + 0.07 × 網路
+    對應筆電可量到的變動功率分配：CPU ~35W、SSD ~6W、WiFi ~3W (合計 ~44W)
+
+    各分項:
+      CPU      = cpu% × (current_freq / base_freq)，cap 100
+                 boost 時 current > base，freq_ratio > 1 反映「踩到底」狀態
+      磁碟 I/O = (read + write MB/s) / 50 × 100，cap 100（50 MB/s 已接近 SSD 功率峰值）
+      網路 I/O = (sent + recv MB/s) / 10 × 100，cap 100（10 MB/s 已接近 WiFi 6 功率峰值）
+
+    100 ≈ CPU 滿載 + 磁碟 50MB/s + 網路 10MB/s 同時發生（很罕見）
+    50  ≈ CPU 中度 + 一項 I/O 重度
+
+    若 LHM 有提供當下最高核心頻率（含 boost），優先用它做 ratio，並維護
+    歷史最高觀測值（_observed_max_clock_mhz）當分母 → 自動校準。
+    """
+    global _observed_max_clock_mhz
+
+    # CPU 分數 — 優先用 LHM 的真實 max clock (含 boost)
+    active_clock = lhm_max_clock_mhz if lhm_max_clock_mhz > 0 else cpu_freq_mhz
+    if active_clock > _observed_max_clock_mhz:
+        _observed_max_clock_mhz = active_clock
+    denom = max(_observed_max_clock_mhz, _CPU_BASE_MHZ, 1.0)
+    freq_ratio = active_clock / denom if active_clock > 0 else 1.0
+    cpu_score = min(100.0, cpu_pct * freq_ratio)
+
+    # 磁碟 I/O 分數
+    if interval_seconds > 0:
+        disk_mb_per_sec = (disk_read_mb + disk_write_mb) / interval_seconds
+        net_mb_per_sec = (net_sent_mb + net_recv_mb) / interval_seconds
+    else:
+        disk_mb_per_sec = 0.0
+        net_mb_per_sec = 0.0
+    disk_score = min(100.0, (disk_mb_per_sec / DISK_IO_FULL_INTENSITY_MB_PER_SEC) * 100)
+    net_score = min(100.0, (net_mb_per_sec / NET_IO_FULL_INTENSITY_MB_PER_SEC) * 100)
+
+    intensity = 0.80 * cpu_score + 0.13 * disk_score + 0.07 * net_score
+    return round(min(100.0, intensity), 1)
+
+# ============================================================
+# 採樣
+# ============================================================
+def get_battery_info(interval_seconds: int) -> dict:
+    # 一次 subprocess 拿到電池+熱點兩個資訊（省一次 PS 啟動成本）
+    win_state = _query_windows_state()
+    battery_data = win_state.get("battery")
+    hotspot_data = win_state.get("hotspot")
+    full_charged_mwh = win_state.get("full_charged")
+
+    # 電池健康度 = 目前最大可充飽容量 / 出廠設計容量
+    battery_health_pct = 0.0
+    if full_charged_mwh and _BATTERY_DESIGN_CAPACITY_MWH > 0:
+        battery_health_pct = round(100.0 * int(full_charged_mwh) / _BATTERY_DESIGN_CAPACITY_MWH, 2)
+
     battery = psutil.sensors_battery()
-    kb, ms = get_and_reset_input_counts()
     net_sent, net_recv = get_and_reset_net_usage()
+    disk_read, disk_write = get_and_reset_disk_io()
+    watts = _compute_watts(battery_data)
+    cpu, mem, cpu_freq = get_system_metrics()
+    lhm = get_lhm_metrics()
+    intensity = compute_work_intensity(cpu, cpu_freq, disk_read, disk_write,
+                                       net_sent, net_recv, interval_seconds,
+                                       lhm_max_clock_mhz=lhm["cpu_max_clock_mhz"])
+    claude_cpu = get_claude_cpu_pct()
+    hotspot_active = bool(hotspot_data and hotspot_data.get("state") == "On")
+    hotspot_clients = int((hotspot_data or {}).get("clients", 0))
 
     if battery is None:
-        return {
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "percent": -1, "status": "no_battery", "plugged_in": False,
-            "seconds_left": -1, "power_watts": 0,
-            "kb_count": kb, "mouse_count": ms,
-            "net_sent_mb": net_sent, "net_recv_mb": net_recv
-        }
-
-    if battery.power_plugged:
-        status = "charging" if battery.percent < 100 else "full"
+        percent, status, plugged, secs = -1, "no_battery", False, -1
     else:
-        status = "discharging"
-
-    secs = battery.secsleft
-    if secs == psutil.POWER_TIME_UNLIMITED:
-        secs = -1
-    elif secs == psutil.POWER_TIME_UNKNOWN:
-        secs = -2
+        if battery.power_plugged:
+            status = "charging" if battery.percent < 100 else "full"
+        else:
+            status = "discharging"
+        secs = battery.secsleft
+        if secs == psutil.POWER_TIME_UNLIMITED:
+            secs = -1
+        elif secs == psutil.POWER_TIME_UNKNOWN:
+            secs = -2
+        percent = int(battery.percent)
+        plugged = bool(battery.power_plugged)
 
     return {
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "percent": battery.percent, "status": status,
-        "plugged_in": battery.power_plugged, "seconds_left": secs,
-        "power_watts": 0, "kb_count": kb, "mouse_count": ms,
-        "net_sent_mb": net_sent, "net_recv_mb": net_recv
+        "percent": percent,
+        "status": status,
+        "plugged_in": plugged,
+        "seconds_left": secs,
+        "power_watts": watts,
+        # Legacy input columns — kept in schema for historical data; always 0 going forward.
+        "kb_count": 0,
+        "mouse_count": 0,
+        "mouse_click": 0,
+        "mouse_move": 0,
+        "net_sent_mb": net_sent,
+        "net_recv_mb": net_recv,
+        "cpu_percent": round(cpu, 1),
+        "mem_percent": round(mem, 1),
+        # 舊欄位 — disk_percent 改成磁碟可用空間意義不大，不再寫入（保留欄位向後相容）
+        "disk_percent": 0,
+        "cpu_freq_mhz": round(cpu_freq, 0),
+        "disk_read_mb": disk_read,
+        "disk_write_mb": disk_write,
+        "work_intensity": intensity,
+        "hotspot_active": hotspot_active,
+        "hotspot_clients": hotspot_clients,
+        # LHM 新增欄位（LHM 不在跑時為 0）
+        "cpu_package_temp_c": lhm["cpu_package_temp_c"],
+        "cpu_package_w": lhm["cpu_package_w"],
+        "cpu_platform_w": lhm["cpu_platform_w"],
+        "cpu_max_clock_mhz": round(lhm["cpu_max_clock_mhz"], 0),
+        "ssd_temp_c": lhm["ssd_temp_c"],
+        "gpu_load_pct": lhm["gpu_load_pct"],
+        # SSD 健康欄位 — LHM 已算好的 Life 跟 Used Space,加上累積寫入量 & 通電時數
+        "ssd_life_pct": lhm["ssd_life_pct"],
+        "ssd_used_space_pct": lhm["ssd_used_space_pct"],
+        "ssd_data_written_gb": lhm["ssd_data_written_gb"],
+        "ssd_power_on_hours": lhm["ssd_power_on_hours"],
+        "battery_health_pct": battery_health_pct,
+        "claude_cpu_pct": claude_cpu,
+        "interval_seconds": interval_seconds,
     }
 
 # ============================================================
-# CSV 記錄
+# CSV（含 schema migration）
 # ============================================================
 def init_csv():
     if not CSV_FILE.exists():
         with open(CSV_FILE, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=CSV_HEADERS)
             writer.writeheader()
-    else:
-        with open(CSV_FILE, "r", encoding="utf-8") as f:
-            reader = csv.reader(f)
-            headers = next(reader, [])
-        missing = [h for h in CSV_HEADERS if h not in headers]
-        if missing:
-            rows = []
-            with open(CSV_FILE, "r", encoding="utf-8") as f:
-                reader = csv.DictReader(f)
-                for row in reader:
-                    for h in missing:
-                        row.setdefault(h, "0")
-                    rows.append(row)
-            with open(CSV_FILE, "w", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=CSV_HEADERS)
-                writer.writeheader()
-                writer.writerows(rows)
-            print(f"📄 已升級 CSV 格式（新增欄位：{', '.join(missing)}）")
+        return
+
+    with open(CSV_FILE, "r", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        headers = next(reader, [])
+    missing = [h for h in CSV_HEADERS if h not in headers]
+    if not missing:
+        return
+
+    rows = []
+    with open(CSV_FILE, "r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            for h in missing:
+                if h == "interval_seconds":
+                    row.setdefault(h, "60")
+                elif h == "hotspot_active":
+                    row.setdefault(h, "False")
+                else:
+                    row.setdefault(h, "0")
+            rows.append(row)
+    with open(CSV_FILE, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_HEADERS)
+        writer.writeheader()
+        writer.writerows(rows)
+    log.info(f"CSV schema migrated, added columns: {', '.join(missing)}")
 
 def append_csv(info: dict):
     with open(CSV_FILE, "a", newline="", encoding="utf-8") as f:
@@ -180,372 +1146,316 @@ def append_csv(info: dict):
         writer.writerow(info)
 
 # ============================================================
-# Git Push
+# /api/battery: mtime 快取 + 大量資料時 downsample
 # ============================================================
-def git_push():
-    """把 CSV 推到 GitHub"""
+_cache_lock = threading.Lock()
+_cache_mtime = 0.0
+_cache_rows: list = []
+
+def _to_int(v, default=0):
     try:
-        cwd = str(SCRIPT_DIR)
-        # git add
-        subprocess.run(["git", "add", "battery_log.csv"], cwd=cwd,
-                       capture_output=True, text=True, timeout=30)
-        # git commit
-        now = datetime.now().strftime("%Y-%m-%d %H:%M")
-        result = subprocess.run(
-            ["git", "commit", "-m", f"📊 Battery data update {now}"],
-            cwd=cwd, capture_output=True, text=True, timeout=30
-        )
-        if "nothing to commit" in result.stdout:
-            return "skip"
-        # git push
-        result = subprocess.run(
-            ["git", "push"],
-            cwd=cwd, capture_output=True, text=True, timeout=60
-        )
-        if result.returncode == 0:
-            return "ok"
-        else:
-            return f"error: {result.stderr[:200]}"
-    except Exception as e:
-        return f"error: {str(e)[:200]}"
+        return int(v)
+    except (ValueError, TypeError):
+        return default
 
-def push_loop(interval_minutes: int):
-    """定時推送到 GitHub"""
-    print(f"🔄 每 {interval_minutes} 分鐘推送一次到 GitHub")
-    while True:
-        time.sleep(interval_minutes * 60)
-        result = git_push()
-        ts = datetime.now().strftime("%H:%M:%S")
-        if result == "ok":
-            print(f"  ☁️  {ts} Git push 成功")
-        elif result == "skip":
-            print(f"  ⏭️  {ts} 無新資料，跳過")
-        else:
-            print(f"  ❌ {ts} Git push 失敗：{result}")
+def _to_float(v, default=0.0):
+    try:
+        return float(v)
+    except (ValueError, TypeError):
+        return default
+
+def _parse_row(row: dict) -> dict:
+    return {
+        "timestamp": row.get("timestamp", ""),
+        "percent": _to_int(row.get("percent")),
+        "status": row.get("status", ""),
+        "plugged_in": row.get("plugged_in") == "True",
+        "seconds_left": _to_int(row.get("seconds_left")),
+        "power_watts": _to_float(row.get("power_watts")),
+        "kb_count": _to_int(row.get("kb_count")),
+        "mouse_count": _to_int(row.get("mouse_count")),
+        "mouse_click": _to_int(row.get("mouse_click")),
+        "mouse_move": _to_int(row.get("mouse_move")),
+        "net_sent_mb": _to_float(row.get("net_sent_mb")),
+        "net_recv_mb": _to_float(row.get("net_recv_mb")),
+        "cpu_percent": _to_float(row.get("cpu_percent")),
+        "mem_percent": _to_float(row.get("mem_percent")),
+        "disk_percent": _to_float(row.get("disk_percent")),
+        "cpu_freq_mhz": _to_float(row.get("cpu_freq_mhz")),
+        "disk_read_mb": _to_float(row.get("disk_read_mb")),
+        "disk_write_mb": _to_float(row.get("disk_write_mb")),
+        "work_intensity": _to_float(row.get("work_intensity")),
+        "hotspot_active": row.get("hotspot_active") == "True",
+        "hotspot_clients": _to_int(row.get("hotspot_clients")),
+        "cpu_package_temp_c": _to_float(row.get("cpu_package_temp_c")),
+        "cpu_package_w": _to_float(row.get("cpu_package_w")),
+        "cpu_platform_w": _to_float(row.get("cpu_platform_w")),
+        "cpu_max_clock_mhz": _to_float(row.get("cpu_max_clock_mhz")),
+        "ssd_temp_c": _to_float(row.get("ssd_temp_c")),
+        "gpu_load_pct": _to_float(row.get("gpu_load_pct")),
+        "ssd_life_pct": _to_float(row.get("ssd_life_pct")),
+        "ssd_used_space_pct": _to_float(row.get("ssd_used_space_pct")),
+        "ssd_data_written_gb": _to_float(row.get("ssd_data_written_gb")),
+        "ssd_power_on_hours": _to_float(row.get("ssd_power_on_hours")),
+        "battery_health_pct": _to_float(row.get("battery_health_pct")),
+        "claude_cpu_pct": _to_float(row.get("claude_cpu_pct")),
+        "interval_seconds": _to_int(row.get("interval_seconds"), 60) or 60,
+    }
+
+def read_csv_cached() -> list:
+    global _cache_mtime, _cache_rows
+    with _cache_lock:
+        if not CSV_FILE.exists():
+            return []
+        mtime = CSV_FILE.stat().st_mtime
+        if mtime != _cache_mtime:
+            with open(CSV_FILE, "r", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                _cache_rows = [_parse_row(r) for r in reader]
+            _cache_mtime = mtime
+        return _cache_rows
+
+_DOWNSAMPLE_AVG_KEYS = (
+    "percent", "power_watts",
+    "kb_count", "mouse_count", "mouse_click", "mouse_move",
+    "net_sent_mb", "net_recv_mb",
+    "cpu_percent", "mem_percent", "disk_percent",
+    "cpu_freq_mhz", "disk_read_mb", "disk_write_mb", "work_intensity",
+    "cpu_package_temp_c", "cpu_package_w", "cpu_platform_w",
+    "cpu_max_clock_mhz", "ssd_temp_c", "gpu_load_pct",
+    "ssd_life_pct", "ssd_used_space_pct",
+    "ssd_data_written_gb", "ssd_power_on_hours",
+    "battery_health_pct",
+    "claude_cpu_pct",
+)
+
+def downsample(rows: list, target: int = DOWNSAMPLE_TARGET) -> list:
+    n = len(rows)
+    if n <= target:
+        return rows
+    bucket = n / target
+    out = []
+    for i in range(target):
+        start = int(i * bucket)
+        end = min(n, max(start + 1, int((i + 1) * bucket)))
+        chunk = rows[start:end]
+        if not chunk:
+            continue
+        rep = dict(chunk[len(chunk) // 2])
+        for k in _DOWNSAMPLE_AVG_KEYS:
+            vals = [r[k] for r in chunk]
+            rep[k] = round(sum(vals) / len(vals), 2)
+        out.append(rep)
+    return out
 
 # ============================================================
-# Web Server
+# HTTP Server（token 驗證）
 # ============================================================
-DASHBOARD_HTML = r"""<!DOCTYPE html>
-<html lang="zh-TW">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>🔋 電池監測儀表板</title>
-<style>
-  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;600;700&family=Noto+Sans+TC:wght@300;400;600;700&display=swap');
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  :root {
-    --bg-primary: #0a0e17; --bg-card: #111827; --bg-card-hover: #1a2332;
-    --border: #1e293b; --text-primary: #e2e8f0; --text-secondary: #94a3b8; --text-dim: #475569;
-    --green: #22c55e; --green-dim: rgba(34,197,94,0.15);
-    --yellow: #eab308; --yellow-dim: rgba(234,179,8,0.15);
-    --red: #ef4444; --red-dim: rgba(239,68,68,0.15);
-    --blue: #3b82f6; --blue-dim: rgba(59,130,246,0.15);
-    --cyan: #06b6d4; --purple: #a855f7;
-    --orange: #f97316; --pink: #ec4899;
-  }
-  body { font-family: 'Noto Sans TC','JetBrains Mono',sans-serif; background: var(--bg-primary); color: var(--text-primary); min-height: 100vh; }
-  body::before { content:''; position:fixed; top:-50%; left:-50%; width:200%; height:200%; background: radial-gradient(circle at 30% 40%, rgba(34,197,94,0.03) 0%, transparent 50%), radial-gradient(circle at 70% 60%, rgba(59,130,246,0.03) 0%, transparent 50%); z-index:-1; animation: bgShift 20s ease-in-out infinite alternate; }
-  @keyframes bgShift { to { transform: translate(5%, 3%); } }
-  .container { max-width: 1200px; margin: 0 auto; padding: 24px; }
-  .header { display:flex; justify-content:space-between; align-items:center; margin-bottom:28px; padding-bottom:20px; border-bottom:1px solid var(--border); }
-  .header h1 { font-size:1.6rem; font-weight:700; }
-  .header h1 span { color: var(--green); }
-  .header-meta { font-family:'JetBrains Mono',monospace; font-size:0.8rem; color:var(--text-dim); }
-  .live-dot { display:inline-block; width:8px; height:8px; background:var(--green); border-radius:50%; margin-right:6px; animation: pulse 2s ease-in-out infinite; }
-  @keyframes pulse { 0%,100%{ opacity:1; box-shadow:0 0 0 0 rgba(34,197,94,0.4); } 50%{ opacity:0.7; box-shadow:0 0 0 6px rgba(34,197,94,0); } }
-  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:14px; margin-bottom:28px; }
-  .card { background:var(--bg-card); border:1px solid var(--border); border-radius:12px; padding:18px; transition:all .3s; }
-  .card:hover { background:var(--bg-card-hover); transform:translateY(-2px); }
-  .card-label { font-size:.7rem; color:var(--text-dim); text-transform:uppercase; letter-spacing:1px; margin-bottom:6px; }
-  .card-value { font-family:'JetBrains Mono',monospace; font-size:1.6rem; font-weight:700; line-height:1; }
-  .card-sub { font-size:.75rem; color:var(--text-secondary); margin-top:5px; }
-  .battery-bar-container { background:var(--bg-card); border:1px solid var(--border); border-radius:12px; padding:20px; margin-bottom:28px; }
-  .battery-bar-header { display:flex; justify-content:space-between; margin-bottom:12px; }
-  .battery-bar-track { height:28px; background:#1e293b; border-radius:14px; overflow:hidden; }
-  .battery-bar-fill { height:100%; border-radius:14px; transition: width 1s ease, background 1s ease; position:relative; overflow:hidden; }
-  .battery-bar-fill::after { content:''; position:absolute; top:0; left:-100%; width:200%; height:100%; background:linear-gradient(90deg,transparent,rgba(255,255,255,0.1),transparent); animation:shimmer 3s infinite; }
-  @keyframes shimmer { to { left:100%; } }
-  .chart-container { background:var(--bg-card); border:1px solid var(--border); border-radius:12px; padding:20px; position:relative; margin-bottom:20px; }
-  .chart-wrapper { position:relative; height:260px; }
-  .chart-wrapper canvas { width:100%!important; height:100%!important; }
-  .chart-header { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; flex-wrap:wrap; gap:8px; }
-  .chart-title { font-size:1rem; font-weight:600; }
-  .chart-legend { display:flex; gap:14px; font-size:.72rem; color:var(--text-secondary); margin-bottom:6px; }
-  .chart-legend span::before { content:''; display:inline-block; width:12px; height:3px; border-radius:2px; margin-right:5px; vertical-align:middle; }
-  .legend-battery::before { background:var(--blue); } .legend-keyboard::before { background:var(--cyan); }
-  .legend-mouse::before { background:var(--purple); } .legend-download::before { background:var(--orange); }
-  .legend-upload::before { background:var(--pink); }
-  .chart-range-btns button { font-family:'JetBrains Mono',monospace; font-size:.7rem; padding:4px 12px; border:1px solid var(--border); background:transparent; color:var(--text-secondary); border-radius:6px; cursor:pointer; margin-left:6px; transition:all .2s; }
-  .chart-range-btns button.active,.chart-range-btns button:hover { background:var(--blue-dim); border-color:var(--blue); color:var(--blue); }
-  .chart-range-btns input[type="date"] { font-family:'JetBrains Mono',monospace; font-size:.7rem; padding:3px 8px; border:1px solid var(--border); background:var(--bg-card); color:var(--text-secondary); border-radius:6px; outline:none; }
-  .chart-range-btns input[type="date"]:focus { border-color:var(--blue); }
-  .chart-range-btns input[type="date"]::-webkit-calendar-picker-indicator { filter:invert(0.6); cursor:pointer; }
-  .log-container { background:var(--bg-card); border:1px solid var(--border); border-radius:12px; padding:20px; max-height:350px; overflow-y:auto; }
-  .log-container::-webkit-scrollbar { width:6px; } .log-container::-webkit-scrollbar-thumb { background:var(--border); border-radius:3px; }
-  table { width:100%; border-collapse:collapse; font-family:'JetBrains Mono',monospace; font-size:.75rem; }
-  th { text-align:left; color:var(--text-dim); font-weight:400; text-transform:uppercase; letter-spacing:1px; font-size:.65rem; padding:7px 10px; border-bottom:1px solid var(--border); position:sticky; top:0; background:var(--bg-card); }
-  td { padding:7px 10px; border-bottom:1px solid rgba(30,41,59,0.5); color:var(--text-secondary); }
-  tr:hover td { color:var(--text-primary); background:rgba(255,255,255,0.02); }
-  .status-badge { display:inline-block; padding:2px 8px; border-radius:4px; font-size:.7rem; font-weight:600; }
-  .status-charging { background:var(--green-dim); color:var(--green); }
-  .status-discharging { background:var(--yellow-dim); color:var(--yellow); }
-  .status-full { background:var(--blue-dim); color:var(--blue); }
-  .activity-bar { display:inline-block; height:6px; border-radius:3px; min-width:2px; vertical-align:middle; margin-right:4px; }
-  .footer { text-align:center; padding:20px; color:var(--text-dim); font-size:.75rem; }
-</style>
-</head>
-<body>
-<div class="container">
-  <div class="header">
-    <h1>🔋 電池<span>監測</span>儀表板</h1>
-    <div class="header-meta">
-      <span class="live-dot"></span><span id="sourceLabel">即時更新中</span>
-      <span id="lastUpdate" style="margin-left:12px;">--</span>
-    </div>
-  </div>
-  <div class="cards">
-    <div class="card"><div class="card-label">電量</div><div class="card-value" id="cardPercent">--%</div><div class="card-sub" id="cardPercentSub"></div></div>
-    <div class="card"><div class="card-label">狀態</div><div class="card-value" id="cardStatus">--</div><div class="card-sub" id="cardStatusSub"></div></div>
-    <div class="card"><div class="card-label">剩餘時間</div><div class="card-value" id="cardTimeLeft">--</div><div class="card-sub" id="cardTimeSub"></div></div>
-    <div class="card"><div class="card-label">⌨️ 鍵盤</div><div class="card-value" style="color:var(--cyan)" id="cardKeyboard">--</div><div class="card-sub">次/分鐘</div></div>
-    <div class="card"><div class="card-label">🖱️ 滑鼠</div><div class="card-value" style="color:var(--purple)" id="cardMouse">--</div><div class="card-sub">次/分鐘</div></div>
-    <div class="card"><div class="card-label">⬇️ 下載</div><div class="card-value" style="color:var(--orange)" id="cardDownload">--</div><div class="card-sub">MB/分鐘</div></div>
-    <div class="card"><div class="card-label">⬆️ 上傳</div><div class="card-value" style="color:var(--pink)" id="cardUpload">--</div><div class="card-sub">MB/分鐘</div></div>
-    <div class="card"><div class="card-label">📊 記錄</div><div class="card-value" id="cardCount">--</div><div class="card-sub">筆</div></div>
-  </div>
-  <div class="battery-bar-container">
-    <div class="battery-bar-header">
-      <span style="font-size:.85rem;font-weight:600;">電池電量</span>
-      <span id="barLabel" style="font-family:'JetBrains Mono',monospace;font-size:.85rem;color:var(--text-secondary);">--%</span>
-    </div>
-    <div class="battery-bar-track"><div class="battery-bar-fill" id="batteryFill" style="width:0%;background:var(--green);"></div></div>
-  </div>
-  <div class="chart-container" style="padding:12px 20px;margin-bottom:16px;">
-    <div class="chart-range-btns" style="display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:4px;">
-      <button onclick="setRange('1d')" id="btn1d" class="active">1天</button>
-      <button onclick="setRange('3d')" id="btn3d">3天</button>
-      <button onclick="setRange('7d')" id="btn7d">7天</button>
-      <button onclick="setRange('30d')" id="btn30d">30天</button>
-      <span style="color:var(--text-dim);margin:0 8px;">|</span>
-      <input type="date" id="dateFrom" title="起始日期" />
-      <span style="color:var(--text-dim);margin:0 4px;">~</span>
-      <input type="date" id="dateTo" title="結束日期" />
-      <button onclick="applyDateRange()" id="btnCustom">套用</button>
-    </div>
-  </div>
-  <div class="chart-container">
-    <div class="chart-header"><div><span class="chart-title">📈 電量 & 活動趨勢</span>
-      <div class="chart-legend"><span class="legend-battery">電量%</span><span class="legend-keyboard">⌨️鍵盤</span><span class="legend-mouse">🖱️滑鼠</span></div>
-    </div></div>
-    <div class="chart-wrapper"><canvas id="chartActivity"></canvas></div>
-  </div>
-  <div class="chart-container">
-    <div class="chart-header"><div><span class="chart-title">🌐 網路流量</span>
-      <div class="chart-legend"><span class="legend-download">⬇️下載MB</span><span class="legend-upload">⬆️上傳MB</span></div>
-    </div></div>
-    <div class="chart-wrapper"><canvas id="chartNetwork"></canvas></div>
-  </div>
-  <div class="log-container">
-    <table><thead><tr><th>時間</th><th>電量</th><th>狀態</th><th>⌨️鍵盤</th><th>🖱️滑鼠</th><th>⬇️下載</th><th>⬆️上傳</th></tr></thead>
-    <tbody id="logBody"></tbody></table>
-  </div>
-  <div class="footer">Battery Monitor · <a href="https://github.com/TJC-KM/battery-monitor" style="color:var(--blue);text-decoration:none;">GitHub</a></div>
-</div>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/papaparse@5/papaparse.min.js"></script>
-<script>
-  let allData = [];
-  let currentRange = '1d';
-  let customFrom = null, customTo = null;
-  let chartActivity = null, chartNetwork = null;
-  const isLocal = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
-  const CSV_URL = isLocal ? '/api/battery' : 'https://raw.githubusercontent.com/TJC-KM/battery-monitor/main/battery_log.csv';
+def get_lan_ip() -> str:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
 
-  const statusMap = {
-    charging:{text:'充電中',cls:'status-charging'},
-    discharging:{text:'放電中',cls:'status-discharging'},
-    full:{text:'已充滿',cls:'status-full'},
-    no_battery:{text:'無電池',cls:''}
-  };
-  function getColor(p){return p>60?'var(--green)':p>30?'var(--yellow)':'var(--red)';}
-  function fmtSec(s){if(s===-1)return'∞ 充電中';if(s===-2)return'計算中…';if(s<=0)return'--';const h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return h>0?h+'h '+m+'m':m+'m';}
-  function filterByRange(data){
-    if(currentRange==='custom'&&customFrom&&customTo){const f=new Date(customFrom+'T00:00:00'),t=new Date(customTo+'T23:59:59');return data.filter(d=>{const x=new Date(d.timestamp);return x>=f&&x<=t;});}
-    const now=new Date(),days={'1d':1,'3d':3,'7d':7,'30d':30}[currentRange]||1;
-    const cutoff=new Date(now.getTime()-days*24*3600000);return data.filter(d=>new Date(d.timestamp)>=cutoff);
-  }
+class _ExclusiveHTTPServer(HTTPServer):
+    """HTTPServer that refuses to share a port — acts as our single-instance lock.
 
-  function updateCards(latest){
-    const p=latest.percent;
-    document.getElementById('cardPercent').textContent=p+'%';
-    document.getElementById('cardPercent').style.color=getColor(p);
-    const st=statusMap[latest.status]||{text:latest.status};
-    document.getElementById('cardStatus').textContent=st.text;
-    document.getElementById('cardStatus').style.color=latest.status==='charging'?'var(--green)':latest.status==='discharging'?'var(--yellow)':'var(--blue)';
-    document.getElementById('cardStatusSub').textContent=latest.plugged_in?'已接電源':'使用電池';
-    document.getElementById('cardTimeLeft').textContent=fmtSec(latest.seconds_left);
-    document.getElementById('cardCount').textContent=allData.length;
-    document.getElementById('lastUpdate').textContent=latest.timestamp;
-    document.getElementById('cardKeyboard').textContent=latest.kb_count||0;
-    document.getElementById('cardMouse').textContent=latest.mouse_count||0;
-    document.getElementById('cardDownload').textContent=(latest.net_recv_mb||0).toFixed(1);
-    document.getElementById('cardUpload').textContent=(latest.net_sent_mb||0).toFixed(1);
-    document.getElementById('batteryFill').style.width=p+'%';
-    document.getElementById('batteryFill').style.background=p>60?'linear-gradient(90deg,#22c55e,#4ade80)':p>30?'linear-gradient(90deg,#eab308,#facc15)':'linear-gradient(90deg,#ef4444,#f87171)';
-    document.getElementById('barLabel').textContent=p+'%';
-    document.getElementById('sourceLabel').textContent=isLocal?'即時更新中':'GitHub 資料（約5分鐘延遲）';
-  }
+    Python's HTTPServer defaults `allow_reuse_address = True`, which on Windows
+    means SO_REUSEADDR lets a second process *hijack* the port (opposite of
+    Linux semantics). We disable that and additionally set SO_EXCLUSIVEADDRUSE
+    on Windows so the bind genuinely fails if another instance is running.
+    """
+    allow_reuse_address = False
 
-  const chartOpts={responsive:true,maintainAspectRatio:false,animation:{duration:500},interaction:{mode:'index',intersect:false},plugins:{legend:{display:false},tooltip:{backgroundColor:'#1e293b',titleColor:'#e2e8f0',bodyColor:'#94a3b8',borderColor:'#334155',borderWidth:1}}};
-  const xScale={type:'time',time:{tooltipFormat:'MM/dd HH:mm:ss',displayFormats:{minute:'HH:mm',hour:'HH:mm',day:'MM/dd'}},grid:{color:'rgba(30,41,59,0.5)'},ticks:{color:'#475569',font:{family:'JetBrains Mono',size:10}}};
+    def server_bind(self):
+        if os.name == "nt":
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except (AttributeError, OSError):
+                pass
+        super().server_bind()
 
-  function updateCharts(){
-    const f=filterByRange(allData),labels=f.map(d=>new Date(d.timestamp)),pcts=f.map(d=>d.percent),kb=f.map(d=>d.kb_count||0),ms=f.map(d=>d.mouse_count||0),nr=f.map(d=>d.net_recv_mb||0),ns=f.map(d=>d.net_sent_mb||0),chg=f.map(d=>d.plugged_in),pc=chg.map(c=>c?'#22c55e':'#eab308');
-    if(!chartActivity){
-      chartActivity=new Chart(document.getElementById('chartActivity').getContext('2d'),{type:'line',data:{labels,datasets:[
-        {label:'電量%',data:pcts,borderColor:'#3b82f6',backgroundColor:'rgba(59,130,246,0.08)',borderWidth:2,pointBackgroundColor:pc,pointBorderColor:pc,pointRadius:2,pointHoverRadius:5,fill:true,tension:.3,yAxisID:'y'},
-        {label:'⌨️鍵盤',data:kb,borderColor:'#06b6d4',backgroundColor:'rgba(6,182,212,0.08)',borderWidth:1.5,pointRadius:0,pointHoverRadius:4,fill:true,tension:.3,yAxisID:'y1'},
-        {label:'🖱️滑鼠',data:ms,borderColor:'#a855f7',backgroundColor:'rgba(168,85,247,0.08)',borderWidth:1.5,pointRadius:0,pointHoverRadius:4,fill:true,tension:.3,yAxisID:'y1'}
-      ]},options:{...chartOpts,scales:{x:xScale,y:{position:'left',min:0,max:100,grid:{color:'rgba(30,41,59,0.5)'},ticks:{color:'#3b82f6',font:{family:'JetBrains Mono',size:10},callback:v=>v+'%'}},y1:{position:'right',min:0,grid:{display:false},ticks:{color:'#06b6d4',font:{family:'JetBrains Mono',size:10}}}}}});
-    } else { chartActivity.data.labels=labels;chartActivity.data.datasets[0].data=pcts;chartActivity.data.datasets[0].pointBackgroundColor=pc;chartActivity.data.datasets[0].pointBorderColor=pc;chartActivity.data.datasets[1].data=kb;chartActivity.data.datasets[2].data=ms;chartActivity.update('none'); }
-    if(!chartNetwork){
-      chartNetwork=new Chart(document.getElementById('chartNetwork').getContext('2d'),{type:'bar',data:{labels,datasets:[
-        {label:'⬇️下載MB',data:nr,backgroundColor:'rgba(249,115,22,0.6)',borderColor:'#f97316',borderWidth:1,borderRadius:2},
-        {label:'⬆️上傳MB',data:ns,backgroundColor:'rgba(236,72,153,0.6)',borderColor:'#ec4899',borderWidth:1,borderRadius:2}
-      ]},options:{...chartOpts,scales:{x:xScale,y:{position:'left',min:0,grid:{color:'rgba(30,41,59,0.5)'},ticks:{color:'#f97316',font:{family:'JetBrains Mono',size:10},callback:v=>v+' MB'}}}}});
-    } else { chartNetwork.data.labels=labels;chartNetwork.data.datasets[0].data=nr;chartNetwork.data.datasets[1].data=ns;chartNetwork.update('none'); }
-  }
+class BatteryHTTPHandler(BaseHTTPRequestHandler):
+    def _send(self, body: bytes, status: int = 200, content_type: str = "text/plain; charset=utf-8"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
-  function updateLog(data){
-    const tbody=document.getElementById('logBody'),recent=data.slice(-50).reverse();
-    const maxKb=Math.max(...data.slice(-50).map(d=>d.kb_count||0),1),maxMs=Math.max(...data.slice(-50).map(d=>d.mouse_count||0),1);
-    tbody.innerHTML=recent.map(d=>{const st=statusMap[d.status]||{text:d.status,cls:''};const kb=d.kb_count||0,ms=d.mouse_count||0;
-      return`<tr><td>${d.timestamp}</td><td style="color:${getColor(d.percent)}">${d.percent}%</td><td><span class="status-badge ${st.cls}">${st.text}</span></td><td><span class="activity-bar" style="width:${Math.max(2,(kb/maxKb)*50)}px;background:var(--cyan)"></span>${kb}</td><td><span class="activity-bar" style="width:${Math.max(2,(ms/maxMs)*50)}px;background:var(--purple)"></span>${ms}</td><td style="color:var(--orange)">${(d.net_recv_mb||0).toFixed(2)}</td><td style="color:var(--pink)">${(d.net_sent_mb||0).toFixed(2)}</td></tr>`;
-    }).join('');
-  }
+    def _send_json(self, payload, status: int = 200):
+        self._send(json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                   status, "application/json; charset=utf-8")
 
-  function setRange(r){currentRange=r;customFrom=null;customTo=null;document.getElementById('dateFrom').value='';document.getElementById('dateTo').value='';document.querySelectorAll('.chart-range-btns button').forEach(b=>b.classList.remove('active'));const el=document.getElementById('btn'+r);if(el)el.classList.add('active');updateCharts();}
-  function applyDateRange(){const f=document.getElementById('dateFrom').value,t=document.getElementById('dateTo').value;if(!f||!t){alert('請選擇起始和結束日期');return;}if(f>t){alert('起始日期不能大於結束日期');return;}currentRange='custom';customFrom=f;customTo=t;document.querySelectorAll('.chart-range-btns button').forEach(b=>b.classList.remove('active'));document.getElementById('btnCustom').classList.add('active');updateCharts();}
+    def _check_token(self, params) -> bool:
+        token = (params.get("token") or [""])[0]
+        return secrets.compare_digest(token, AUTH_TOKEN)
 
-  function parseRow(r){
-    return {timestamp:r.timestamp,percent:parseInt(r.percent),status:r.status,
-      plugged_in:r.plugged_in==='True'||r.plugged_in===true,
-      seconds_left:parseInt(r.seconds_left),power_watts:parseFloat(r.power_watts||0),
-      kb_count:parseInt(r.kb_count||0),mouse_count:parseInt(r.mouse_count||0),
-      net_sent_mb:parseFloat(r.net_sent_mb||0),net_recv_mb:parseFloat(r.net_recv_mb||0)};
-  }
-
-  async function fetchData(){
-    try {
-      if(isLocal){
-        const resp=await fetch('/api/battery');
-        allData=(await resp.json()).map(parseRow);
-      } else {
-        const resp=await fetch(CSV_URL+'?t='+Date.now());
-        const text=await resp.text();
-        const parsed=Papa.parse(text.trim(),{header:true,skipEmptyLines:true});
-        allData=parsed.data.map(parseRow);
-      }
-      if(allData.length>0){updateCards(allData[allData.length-1]);updateCharts();updateLog(allData);}
-    } catch(e){ console.error('Fetch error:',e); }
-  }
-
-  fetchData();
-  setInterval(fetchData, isLocal ? 10000 : 300000);
-</script>
-</body>
-</html>
-"""
-
-class BatteryHTTPHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/" or self.path == "/index.html":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(DASHBOARD_HTML.encode("utf-8"))
-        elif self.path == "/api/battery":
-            records = []
-            if CSV_FILE.exists():
-                with open(CSV_FILE, "r", encoding="utf-8") as f:
-                    reader = csv.DictReader(f)
-                    for row in reader:
-                        row["percent"] = int(row["percent"])
-                        row["plugged_in"] = row["plugged_in"] == "True"
-                        row["seconds_left"] = int(row["seconds_left"])
-                        row["power_watts"] = float(row.get("power_watts") or 0)
-                        row["kb_count"] = int(row.get("kb_count") or 0)
-                        row["mouse_count"] = int(row.get("mouse_count") or 0)
-                        row["net_sent_mb"] = float(row.get("net_sent_mb") or 0)
-                        row["net_recv_mb"] = float(row.get("net_recv_mb") or 0)
-                        records.append(row)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.wfile.write(json.dumps(records, ensure_ascii=False).encode("utf-8"))
-        elif self.path == "/api/current":
-            info = get_battery_info()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.wfile.write(json.dumps(info, ensure_ascii=False).encode("utf-8"))
-        else:
-            self.send_error(404)
+        parsed = urlparse(self.path)
+        path = parsed.path
+        params = parse_qs(parsed.query)
 
-    def log_message(self, format, *args):
+        if not self._check_token(params):
+            msg = (
+                "Unauthorized. Append ?token=YOUR_TOKEN to the URL.\n"
+                f"Token is stored in: {TOKEN_FILE}\n"
+            )
+            self._send(msg.encode("utf-8"), status=401)
+            return
+
+        if path in ("/", "/index.html"):
+            try:
+                html = DASHBOARD_FILE.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                self._send(b"dashboard.html not found next to battery_monitor.py", status=500)
+                return
+            self._send(html.encode("utf-8"), content_type="text/html; charset=utf-8")
+            return
+
+        if path == "/api/battery":
+            rows = read_csv_cached()
+            if len(rows) > DOWNSAMPLE_TARGET:
+                # 最近 RAW_RECENT_KEEP 筆保留原始 1 分鐘解析度（log 表格 + 近期圖用），
+                # 只把更舊的資料抽稀（30 天圖才需要），避免整個被壓成 ~3 分鐘。
+                recent = rows[-RAW_RECENT_KEEP:]
+                older = rows[:-RAW_RECENT_KEEP]
+                if older:
+                    older = downsample(older, max(1, DOWNSAMPLE_TARGET - len(recent)))
+                rows = older + recent
+            self._send_json(rows)
+            return
+
+        if path == "/api/current":
+            # 即時取樣（interval 此處純為標籤，傳 0 表示「不適用於常規取樣節奏」）
+            self._send_json(get_battery_info(0))
+            return
+
+        if path == "/api/apps":
+            if not APP_CSV_FILE.exists():
+                self._send_json([])
+                return
+            try:
+                with open(APP_CSV_FILE, "r", encoding="utf-8") as f:
+                    rows = list(csv.DictReader(f))
+                self._send_json(rows)
+            except Exception as e:
+                self._send(f"app csv read failed: {e}".encode("utf-8"), status=500)
+            return
+
+        if path == "/api/claude-usage":
+            try:
+                self._send_json(get_claude_token_usage())
+            except Exception as e:
+                self._send(f"claude usage parse failed: {e}".encode("utf-8"), status=500)
+            return
+
+        self.send_error(404)
+
+    def log_message(self, fmt, *args):
+        # 抑制預設 access log，避免洗版
         pass
 
 # ============================================================
 # 主程式
 # ============================================================
 def monitor_loop(interval: int):
-    print(f"📝 開始記錄電池狀態（每 {interval} 秒）")
-    print(f"📄 CSV 檔案：{CSV_FILE}")
+    log.info(f"Sampling every {interval}s -> {CSV_FILE}")
     while True:
-        info = get_battery_info()
-        append_csv(info)
-        pct = info['percent']; status = info['status']; ts = info['timestamp']
-        kb = info['kb_count']; ms = info['mouse_count']
-        ns = info['net_sent_mb']; nr = info['net_recv_mb']
-        plugged = "🔌" if info['plugged_in'] else "🔋"
-        print(f"  {ts}  {plugged} {pct}%  ({status})  ⌨️{kb} 🖱️{ms}  ⬇️{nr}MB ⬆️{ns}MB")
+        try:
+            info = get_battery_info(interval)
+            append_csv(info)
+            # LHM self-healing — 用剛剛這筆的 LHM 值判斷,該救就救
+            maybe_revive_lhm({
+                "cpu_package_temp_c": info["cpu_package_temp_c"],
+                "cpu_package_w": info["cpu_package_w"],
+            })
+            # 低電量 email 警報(20/15/10/5% 各一封,充電後 reset)
+            maybe_send_low_battery_alert(info)
+            # 高電量 email 提醒(充到 90% 一封,拔電或掉到 85% 才 reset)
+            maybe_send_high_battery_alert(info)
+            # 累積 SoC platform W → 給 app snapshot 算 rolling 平均(避免抓到瞬間 idle)
+            global _app_sample_counter, _soc_w_sum, _soc_w_count
+            if info["cpu_platform_w"] > 0:
+                _soc_w_sum += info["cpu_platform_w"]
+                _soc_w_count += 1
+
+            # App snapshot — 每 N 個採樣記一次(N=30,base 60s → 30 分鐘一次)
+            _app_sample_counter += 1
+            if _app_sample_counter >= APP_SNAPSHOT_EVERY_N_SAMPLES:
+                _app_sample_counter = 0
+                avg_soc_w = (_soc_w_sum / _soc_w_count) if _soc_w_count > 0 else 0.0
+                _soc_w_sum = 0.0; _soc_w_count = 0  # reset for next window
+                try:
+                    app_rows = get_app_snapshot(avg_soc_w)
+                    append_app_csv(app_rows)
+                    if app_rows:
+                        top = app_rows[0]
+                        log.info(f"📱 app snapshot: {len(app_rows)} apps · "
+                                 f"avg SoC {avg_soc_w:.1f}W · "
+                                 f"top {top['process_name']} {top['cpu_pct']}% = {top['est_watts_avg']}W")
+                except Exception:
+                    log.exception("app snapshot failed")
+            plugged = "🔌" if info["plugged_in"] else "🔋"
+            hs = f"  📶ON×{info['hotspot_clients']}" if info["hotspot_active"] else ""
+            # 顯示 LHM 資料時加 [ ]，沒抓到（0）就省略整段
+            lhm_part = ""
+            if info["cpu_package_temp_c"] > 0 or info["cpu_package_w"] > 0:
+                clock_max = info.get("cpu_max_clock_mhz") or info["cpu_freq_mhz"]
+                lhm_part = (f"  [CPU {info['cpu_package_temp_c']:.0f}°C "
+                            f"{info['cpu_package_w']:.1f}W @ {clock_max:.0f}MHz · "
+                            f"SSD {info['ssd_temp_c']:.0f}°C]")
+            claude_part = f"  🤖{info['claude_cpu_pct']:.0f}%" if info["claude_cpu_pct"] > 5 else ""
+            log.info(
+                f"{plugged} {info['percent']}% ({info['status']})  "
+                f"⚡{info['power_watts']}W  🔥{info['work_intensity']}  "
+                f"cpu={info['cpu_percent']}% mem={info['mem_percent']}%  "
+                f"disk ⬇{info['disk_read_mb']}MB ⬆{info['disk_write_mb']}MB  "
+                f"net ⬇{info['net_recv_mb']}MB ⬆{info['net_sent_mb']}MB{hs}{lhm_part}{claude_part}"
+            )
+        except Exception:
+            log.exception("monitor_loop iteration failed")
         time.sleep(interval)
 
 def main():
-    parser = argparse.ArgumentParser(description="電池監測工具")
-    parser.add_argument("--interval", type=int, default=60, help="記錄間隔（秒），預設 60")
-    parser.add_argument("--port", type=int, default=5678, help="Web Server port，預設 5678")
-    parser.add_argument("--push-interval", type=int, default=5, help="Git push 間隔（分鐘），預設 5")
-    parser.add_argument("--no-push", action="store_true", help="不推送到 GitHub")
+    parser = argparse.ArgumentParser(description="Battery & system monitor")
+    parser.add_argument("--interval", type=int, default=60, help="取樣間隔秒數，預設 60")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"web server port，預設 {DEFAULT_PORT}")
     args = parser.parse_args()
 
-    init_csv()
-    start_input_listeners()
+    # 先綁 port — 同時當作 single-instance lock，第二個 instance 會在此失敗
+    try:
+        server = _ExclusiveHTTPServer(("0.0.0.0", args.port), BatteryHTTPHandler)
+    except OSError as e:
+        log.error(f"Cannot bind port {args.port}: {e}. Another instance running?")
+        sys.exit(1)
 
-    # 背景記錄
+    init_csv()
     threading.Thread(target=monitor_loop, args=(args.interval,), daemon=True).start()
 
-    # Git push
-    if not args.no_push:
-        threading.Thread(target=push_loop, args=(args.push_interval,), daemon=True).start()
-    else:
-        print("⏸️  GitHub 推送已停用")
-
-    # Web Server
-    server = HTTPServer(("0.0.0.0", args.port), BatteryHTTPHandler)
-    print(f"\n🌐 本機儀表板：http://localhost:{args.port}")
-    print(f"🌍 遠端儀表板：https://TJC-KM.github.io/battery-monitor/")
-    print(f"   按 Ctrl+C 停止\n")
+    lan_ip = get_lan_ip()
+    url_local = f"http://localhost:{args.port}/?token={AUTH_TOKEN}"
+    url_lan = f"http://{lan_ip}:{args.port}/?token={AUTH_TOKEN}"
+    log.info("=" * 70)
+    log.info("Dashboard URLs (bookmark one of these):")
+    log.info(f"  Local:  {url_local}")
+    log.info(f"  LAN:    {url_lan}")
+    log.info(f"  Token file: {TOKEN_FILE}")
+    log.info("Press Ctrl+C to stop.")
+    log.info("=" * 70)
 
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n👋 已停止監測")
+        log.info("Shutting down")
         server.server_close()
 
 if __name__ == "__main__":

@@ -1,0 +1,8 @@
+{
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 587,
+    "smtp_user": "你的_gmail@gmail.com",
+    "smtp_password": "貼上_16字_app_password_含空格也行",
+    "from_address": "你的_gmail@gmail.com",
+    "to_address": "你的_gmail@gmail.com"
+}

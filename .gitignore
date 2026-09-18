@@ -1,0 +1,12 @@
+auth_token.txt
+battery_monitor.log
+battery_monitor.log.*
+send_tunnel_url.log
+email_config.json
+tunnel.log
+tunnel.err.log
+tunnel_url.txt
+start_all.log
+app_log.csv
+__pycache__/
+*.pyc

@@ -1,0 +1,1358 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>系統監測</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>💻</text></svg>" />
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;600;700&family=Noto+Sans+TC:wght@300;400;600;700&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  :root {
+    --bg-primary: #0a0e17; --bg-card: #111827; --bg-card-hover: #1a2332;
+    --border: #1e293b; --text-primary: #e2e8f0; --text-secondary: #94a3b8; --text-dim: #475569;
+    --green: #22c55e; --green-dim: rgba(34,197,94,0.15);
+    --yellow: #eab308; --yellow-dim: rgba(234,179,8,0.15);
+    --red: #ef4444; --red-dim: rgba(239,68,68,0.15);
+    --blue: #3b82f6; --blue-dim: rgba(59,130,246,0.15);
+    --orange: #f97316; --pink: #ec4899;
+    --teal: #14b8a6; --lime: #84cc16; --cyan: #06b6d4; --purple: #a855f7;
+  }
+  body { font-family: 'Noto Sans TC','JetBrains Mono',sans-serif; background: var(--bg-primary); color: var(--text-primary); min-height: 100vh; }
+  body::before { content:''; position:fixed; top:-50%; left:-50%; width:200%; height:200%; background: radial-gradient(circle at 30% 40%, rgba(34,197,94,0.03) 0%, transparent 50%), radial-gradient(circle at 70% 60%, rgba(59,130,246,0.03) 0%, transparent 50%); z-index:-1; animation: bgShift 20s ease-in-out infinite alternate; }
+  @keyframes bgShift { to { transform: translate(5%, 3%); } }
+  .container { max-width: 1280px; margin: 0 auto; padding: 18px; }
+
+  /* HEADER */
+  .header { display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; padding-bottom:14px; border-bottom:1px solid var(--border); flex-wrap:wrap; gap:12px; }
+  .header h1 { font-size:1.5rem; font-weight:700; }
+  .header h1 span { color: var(--green); }
+  .header-sub { font-size:.72rem; color:var(--text-dim); margin-top:3px; }
+  .header-meta { font-family:'JetBrains Mono',monospace; font-size:0.78rem; color:var(--text-dim); text-align:right; }
+  .live-dot { display:inline-block; width:8px; height:8px; background:var(--green); border-radius:50%; margin-right:6px; animation: pulse 2s ease-in-out infinite; }
+  @keyframes pulse { 0%,100%{opacity:1; box-shadow:0 0 0 0 rgba(34,197,94,0.4);} 50%{opacity:0.7; box-shadow:0 0 0 6px rgba(34,197,94,0);} }
+
+  /* HERO ROW — 4 big stat cards */
+  .hero { display:grid; grid-template-columns:repeat(4, 1fr); gap:12px; margin-bottom:18px; }
+  @media (max-width: 720px) { .hero { grid-template-columns:repeat(2, 1fr); } }
+  .hero-card { background:var(--bg-card); border:1px solid var(--border); border-radius:14px; padding:16px 18px; position:relative; overflow:hidden; }
+  .hero-card::before { content:''; position:absolute; left:0; top:0; bottom:0; width:3px; background:var(--accent, var(--blue)); }
+  .hero-card.battery::before { background:var(--blue); transition: background .4s ease, box-shadow .4s ease, width .3s ease; }
+  .hero-card.cpu::before { background:var(--red); }
+  .hero-card.power::before { background:var(--yellow); }
+  .hero-card.intensity::before { background:var(--orange); }
+
+  /* 充電 / 放電狀態的強烈視覺差異 */
+  .hero-card.battery { transition: background .4s ease; }
+  .hero-card.battery.charging {
+    background: linear-gradient(135deg, rgba(34,197,94,0.22), var(--bg-card) 65%);
+  }
+  .hero-card.battery.charging::before {
+    background: var(--green);
+    width: 6px;
+    box-shadow: 0 0 18px rgba(34,197,94,0.75);
+    animation: chargingFlow 1.6s ease-in-out infinite;
+  }
+  .hero-card.battery.discharging {
+    background: linear-gradient(135deg, rgba(234,179,8,0.14), var(--bg-card) 65%);
+  }
+  .hero-card.battery.discharging::before {
+    background: var(--yellow);
+    width: 4px;
+  }
+  .hero-card.battery.full {
+    background: linear-gradient(135deg, rgba(59,130,246,0.15), var(--bg-card) 65%);
+  }
+  .hero-card.battery.full::before {
+    background: var(--blue);
+    width: 5px;
+    box-shadow: 0 0 12px rgba(59,130,246,0.5);
+  }
+  @keyframes chargingFlow {
+    0%, 100% { opacity: 1; box-shadow: 0 0 18px rgba(34,197,94,0.75), inset 0 0 0 0 rgba(34,197,94,0.3); }
+    50%      { opacity: 0.55; box-shadow: 0 0 6px rgba(34,197,94,0.3), inset 0 0 0 0 rgba(34,197,94,0.0); }
+  }
+  /* 內部小閃電圖示，僅充電時顯示 */
+  .hero-card.battery .charging-icon {
+    display:none; position:absolute; top:14px; right:14px; font-size:1.2rem;
+    color:var(--green); text-shadow:0 0 8px rgba(34,197,94,0.6);
+    animation: chargingBolt 1.4s ease-in-out infinite;
+  }
+  .hero-card.battery.charging .charging-icon { display:block; }
+  @keyframes chargingBolt {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50%      { transform: scale(1.15); opacity: 0.6; }
+  }
+  .hero-label { font-size:.7rem; color:var(--text-dim); text-transform:uppercase; letter-spacing:1.5px; margin-bottom:4px; }
+  .hero-value { font-family:'JetBrains Mono',monospace; font-size:2rem; font-weight:700; line-height:1.1; }
+  .hero-unit { font-size:.9rem; color:var(--text-secondary); margin-left:2px; }
+  .hero-sub { font-size:.72rem; color:var(--text-secondary); margin-top:5px; }
+
+  /* SECTIONS — grouped subsystem cards */
+  .sections { display:grid; grid-template-columns:repeat(4, 1fr); gap:12px; margin-bottom:18px; }
+  @media (max-width: 960px) { .sections { grid-template-columns:repeat(2, 1fr); } }
+  @media (max-width: 540px) { .sections { grid-template-columns:1fr; } }
+  .sec { background:var(--bg-card); border:1px solid var(--border); border-radius:12px; padding:14px 16px; }
+  .sec-title { font-size:.78rem; color:var(--text-secondary); font-weight:600; margin-bottom:10px; padding-bottom:6px; border-bottom:1px dashed var(--border); }
+  .sec-row { display:flex; justify-content:space-between; font-size:.78rem; padding:3px 0; }
+  .sec-row .k { color:var(--text-dim); }
+  .sec-row .v { font-family:'JetBrains Mono',monospace; color:var(--text-primary); font-weight:600; }
+  .sec-bar { height:6px; background:#1e293b; border-radius:3px; overflow:hidden; margin-top:8px; }
+  .sec-bar > div { height:100%; transition: width 1s ease, background 1s ease; }
+
+  /* RANGE SELECTOR */
+  .range-bar { display:flex; align-items:center; justify-content:center; flex-wrap:wrap; gap:4px; background:var(--bg-card); border:1px solid var(--border); border-radius:12px; padding:10px 14px; margin-bottom:12px; }
+  .range-bar button { font-family:'JetBrains Mono',monospace; font-size:.72rem; padding:5px 12px; border:1px solid var(--border); background:transparent; color:var(--text-secondary); border-radius:6px; cursor:pointer; transition:all .2s; }
+  .range-bar button.active, .range-bar button:hover { background:var(--blue-dim); border-color:var(--blue); color:var(--blue); }
+  .range-bar input[type="date"] { font-family:'JetBrains Mono',monospace; font-size:.72rem; padding:4px 8px; border:1px solid var(--border); background:var(--bg-card); color:var(--text-secondary); border-radius:6px; outline:none; }
+  .range-bar input[type="date"]::-webkit-calendar-picker-indicator { filter:invert(0.6); cursor:pointer; }
+  .range-sep { color:var(--text-dim); margin:0 6px; }
+
+  /* CHART TABS + MAIN CHART */
+  .chart-wrap { background:var(--bg-card); border:1px solid var(--border); border-radius:12px; padding:14px 16px; margin-bottom:14px; }
+  .chart-tabs { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; padding-bottom:10px; border-bottom:1px solid var(--border); }
+  .chart-tabs button { font-size:.78rem; padding:6px 12px; border:1px solid var(--border); background:transparent; color:var(--text-secondary); border-radius:6px; cursor:pointer; transition:all .2s; }
+  .chart-tabs button.active { background:var(--blue-dim); border-color:var(--blue); color:var(--blue); }
+  .compare-toggle { display:flex; align-items:center; gap:6px; margin-bottom:8px; font-size:.72rem; }
+  .compare-toggle .label { color:var(--text-dim); }
+  .compare-toggle button { font-size:.7rem; padding:3px 10px; border:1px solid var(--border); background:transparent; color:var(--text-secondary); border-radius:5px; cursor:pointer; transition:all .2s; }
+  .compare-toggle button.active { background:var(--blue-dim); border-color:var(--blue); color:var(--blue); }
+  .chart-legend { display:flex; gap:14px; font-size:.72rem; color:var(--text-secondary); margin-bottom:6px; flex-wrap:wrap; }
+  .chart-legend span::before { content:''; display:inline-block; width:12px; height:3px; border-radius:2px; margin-right:5px; vertical-align:middle; background:var(--blue); }
+  .chart-canvas-box { position:relative; height:320px; }
+  .chart-canvas-box canvas { width:100%!important; height:100%!important; }
+
+  /* COLLAPSIBLE */
+  details { background:var(--bg-card); border:1px solid var(--border); border-radius:12px; margin-bottom:12px; }
+  details summary { padding:14px 16px; font-size:.86rem; font-weight:600; cursor:pointer; list-style:none; display:flex; justify-content:space-between; align-items:center; }
+  details summary::-webkit-details-marker { display:none; }
+  details summary::after { content:'▾'; color:var(--text-dim); transition:transform .2s; }
+  details[open] summary::after { transform:rotate(180deg); }
+  details > div { padding:0 16px 16px; }
+
+  /* HEATMAP */
+  .heatmap-grid { display:grid; gap:2px; background:var(--border); padding:2px; border-radius:6px; }
+  .heatmap-grid .hcell { background:var(--bg-card); min-height:13px; min-width:13px; border-radius:2px; }
+  .heatmap-grid .hcell:hover { outline:1px solid var(--text-secondary); }
+  .heatmap-grid .hlabel { background:transparent; color:var(--text-dim); font-size:.6rem; font-family:'JetBrains Mono',monospace; text-align:center; padding:1px 2px; }
+  .heatmap-grid .hlabel.left { text-align:right; padding-right:6px; }
+  .heatmap-legend { display:flex; gap:10px; align-items:center; font-size:.7rem; color:var(--text-secondary); margin-top:10px; flex-wrap:wrap; }
+  .heatmap-legend .sw { display:inline-block; width:14px; height:10px; border-radius:2px; margin-right:3px; vertical-align:middle; }
+
+  /* LOG TABLE */
+  .log-box { max-height:340px; overflow:auto; }
+  .log-box::-webkit-scrollbar { width:6px; height:6px; } .log-box::-webkit-scrollbar-thumb { background:var(--border); border-radius:3px; }
+  table { width:100%; border-collapse:collapse; font-family:'JetBrains Mono',monospace; font-size:.72rem; }
+  th { text-align:left; color:var(--text-dim); font-weight:400; text-transform:uppercase; letter-spacing:1px; font-size:.62rem; padding:6px 8px; border-bottom:1px solid var(--border); position:sticky; top:0; background:var(--bg-card); }
+  td { padding:5px 8px; border-bottom:1px solid rgba(30,41,59,0.5); color:var(--text-secondary); white-space:nowrap; }
+  tr:hover td { color:var(--text-primary); background:rgba(255,255,255,0.02); }
+  .status-badge { display:inline-block; padding:1px 7px; border-radius:4px; font-size:.66rem; font-weight:600; }
+  .status-charging { background:var(--green-dim); color:var(--green); }
+  .status-discharging { background:var(--yellow-dim); color:var(--yellow); }
+  .status-full { background:var(--blue-dim); color:var(--blue); }
+
+  .footer { text-align:center; padding:18px; color:var(--text-dim); font-size:.72rem; }
+  .error-box { background:var(--red-dim); border:1px solid var(--red); border-radius:12px; padding:14px; color:var(--red); margin-bottom:14px; font-family:'JetBrains Mono',monospace; font-size:.82rem; }
+</style>
+</head>
+<body>
+<div class="container">
+
+  <div class="header">
+    <div>
+      <h1>💻 系統<span>監測</span></h1>
+      <div class="header-sub" id="cpuModel">—</div>
+    </div>
+    <div class="header-meta">
+      <div><span class="live-dot"></span><span id="sourceLabel">即時更新中</span></div>
+      <div id="lastUpdate" style="margin-top:3px;">--</div>
+    </div>
+  </div>
+
+  <div id="errorBox" class="error-box" style="display:none;"></div>
+
+  <!-- HERO: 4 big current stats -->
+  <div class="hero">
+    <div class="hero-card battery" id="heroBatteryCard">
+      <div class="charging-icon">⚡</div>
+      <div class="hero-label" id="heroBatteryLabel">🔋 電池</div>
+      <div><span class="hero-value" id="heroBattery">--</span><span class="hero-unit">%</span></div>
+      <div class="hero-sub" id="heroBatterySub">—</div>
+    </div>
+    <div class="hero-card cpu">
+      <div class="hero-label">🌡️ CPU 溫度</div>
+      <div><span class="hero-value" id="heroCpuTemp">--</span><span class="hero-unit">°C</span></div>
+      <div class="hero-sub" id="heroCpuTempSub">—</div>
+    </div>
+    <div class="hero-card power">
+      <div class="hero-label">⚡ SoC 功耗</div>
+      <div><span class="hero-value" id="heroCpuW">--</span><span class="hero-unit">W</span></div>
+      <div class="hero-sub" id="heroCpuWSub">—</div>
+    </div>
+    <div class="hero-card intensity">
+      <div class="hero-label">🔥 工作強度</div>
+      <div><span class="hero-value" id="heroIntensity">--</span><span class="hero-unit">/100</span></div>
+      <div class="hero-sub" id="heroIntensitySub">—</div>
+    </div>
+  </div>
+
+  <!-- SECTIONS: per-subsystem detail cards -->
+  <div class="sections">
+    <div class="sec">
+      <div class="sec-title">🔋 電池 / 電源</div>
+      <div class="sec-row"><span class="k">電量</span><span class="v" id="dBatt">--</span></div>
+      <div class="sec-row"><span class="k">狀態</span><span class="v" id="dBattStatus">--</span></div>
+      <div class="sec-row"><span class="k">瓦數</span><span class="v" id="dBattW">--</span></div>
+      <div class="sec-row"><span class="k">剩餘時間</span><span class="v" id="dBattLeft">--</span></div>
+      <div class="sec-row"><span class="k">電池健康</span><span class="v" id="dBattHealth">--</span></div>
+      <div class="sec-bar"><div id="dBattBar" style="width:0%; background:var(--blue);"></div></div>
+    </div>
+    <div class="sec">
+      <div class="sec-title">💻 CPU</div>
+      <div class="sec-row"><span class="k">使用率</span><span class="v" id="dCpuPct">--</span></div>
+      <div class="sec-row"><span class="k">頻率(現/max)</span><span class="v" id="dCpuClock">--</span></div>
+      <div class="sec-row"><span class="k">溫度</span><span class="v" id="dCpuTemp">--</span></div>
+      <div class="sec-row"><span class="k">SoC 功耗</span><span class="v" id="dCpuPow">--</span></div>
+      <div class="sec-bar"><div id="dCpuBar" style="width:0%; background:var(--red);"></div></div>
+    </div>
+    <div class="sec">
+      <div class="sec-title">🧠 RAM / 💾 SSD</div>
+      <div class="sec-row"><span class="k">RAM</span><span class="v" id="dMem">--</span></div>
+      <div class="sec-row"><span class="k">SSD 健康</span><span class="v" id="dSsdLife">--</span></div>
+      <div class="sec-row"><span class="k">SSD 溫度</span><span class="v" id="dSsd">--</span></div>
+      <div class="sec-row"><span class="k">磁碟 R</span><span class="v" id="dDiskR">--</span></div>
+      <div class="sec-row"><span class="k">磁碟 W</span><span class="v" id="dDiskW">--</span></div>
+      <div class="sec-bar"><div id="dMemBar" style="width:0%; background:var(--teal);"></div></div>
+    </div>
+    <div class="sec">
+      <div class="sec-title">🌐 網路 / GPU / 熱點</div>
+      <div class="sec-row"><span class="k">⬇️ 下載</span><span class="v" id="dNetD">--</span></div>
+      <div class="sec-row"><span class="k">⬆️ 上傳</span><span class="v" id="dNetU">--</span></div>
+      <div class="sec-row"><span class="k">GPU 使用率</span><span class="v" id="dGpu">--</span></div>
+      <div class="sec-row"><span class="k">📶 熱點</span><span class="v" id="dHotspot">--</span></div>
+      <div class="sec-row" style="border-top:1px dashed var(--border); margin-top:6px; padding-top:8px;"><span class="k">📊 記錄</span><span class="v" id="dCount">--</span></div>
+    </div>
+  </div>
+
+  <!-- RANGE SELECTOR (shared by chart + heatmap) -->
+  <div class="range-bar">
+    <button onclick="setRange('yesterday')" id="btnyesterday">前一天</button>
+    <button onclick="setRange('1d')" id="btn1d" class="active">1天</button>
+    <button onclick="setRange('3d')" id="btn3d">3天</button>
+    <button onclick="setRange('7d')" id="btn7d">7天</button>
+    <button onclick="setRange('30d')" id="btn30d">30天</button>
+    <span class="range-sep">|</span>
+    <input type="date" id="dateFrom" title="起始" />
+    <span class="range-sep">~</span>
+    <input type="date" id="dateTo" title="結束" />
+    <button onclick="applyDateRange()" id="btnCustom">套用</button>
+  </div>
+
+  <!-- MAIN CHART WITH TABS -->
+  <div class="chart-wrap">
+    <div class="chart-tabs">
+      <button onclick="setTab('battery')" id="tabbattery" class="active">🔋 電池 + 溫度</button>
+      <button onclick="setTab('thermal')" id="tabthermal">🌡️ 溫度</button>
+      <button onclick="setTab('network')" id="tabnetwork">🌐 網路</button>
+      <button onclick="setTab('intensity')" id="tabintensity">🔥 工作強度</button>
+      <button onclick="setTab('apps')" id="tabapps">📱 應用程式</button>
+      <button onclick="setTab('claude_usage')" id="tabclaude_usage">🤖 Claude 用量</button>
+      <button onclick="setTab('heatmap')" id="tabheatmap">🗓️ 熱力圖</button>
+    </div>
+    <div class="compare-toggle" id="compareToggle" style="display:none;">
+      <span class="label">📈 對照組:</span>
+      <button onclick="setCompareMode('week')" id="cmp_week" class="active">上週同日</button>
+      <button onclick="setCompareMode('yesterday')" id="cmp_yesterday">前一天</button>
+    </div>
+    <div class="chart-legend" id="chartLegend"></div>
+    <div class="chart-canvas-box" id="chartCanvasBox"><canvas id="mainChart"></canvas></div>
+    <!-- Claude 活躍帶 — 只在電池 tab 顯示,跟電池曲線時間軸對齊 -->
+    <div id="claudeStripBox" style="display:none;">
+      <div style="font-size:.7rem; color:var(--text-dim); margin-top:10px; margin-bottom:4px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+        <span>🤖 Claude 活躍度(% of total CPU,滑鼠移上看詳細)</span>
+        <span style="font-size:.65rem; display:flex; gap:8px; align-items:center;">
+          <span><span style="display:inline-block;width:10px;height:8px;background:rgba(71,85,105,0.55);border-radius:1px;vertical-align:middle"></span> 閒置</span>
+          <span><span style="display:inline-block;width:10px;height:8px;background:rgba(132,204,22,0.75);border-radius:1px;vertical-align:middle"></span> 微</span>
+          <span><span style="display:inline-block;width:10px;height:8px;background:rgba(234,179,8,0.85);border-radius:1px;vertical-align:middle"></span> 輕</span>
+          <span><span style="display:inline-block;width:10px;height:8px;background:rgba(249,115,22,0.92);border-radius:1px;vertical-align:middle"></span> 中</span>
+          <span><span style="display:inline-block;width:10px;height:8px;background:rgba(239,68,68,0.96);border-radius:1px;vertical-align:middle"></span> 重</span>
+        </span>
+      </div>
+      <div style="height:20px; border-radius:4px; overflow:hidden; background:rgba(255,255,255,0.02);"><canvas id="claudeStrip"></canvas></div>
+    </div>
+    <div id="appsArea" style="display:none;">
+      <div style="font-size:.72rem; color:var(--text-dim); margin-bottom:8px;">
+        4 個時段各看哪些 app 在吃電(估算 Wh 占比)· 選取範圍內所有日子加總
+      </div>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:14px;" id="appsPiesGrid"></div>
+      <div style="font-size:.72rem; color:var(--text-secondary); margin:18px 0 6px 0; font-weight:600;">
+        📊 累計排行(選取時段內,全 24 小時)
+      </div>
+      <div class="log-box" style="max-height:280px;">
+        <table>
+          <thead><tr>
+            <th>App</th>
+            <th>實例</th>
+            <th>樣本</th>
+            <th>累計 CPU 分鐘</th>
+            <th>平均 RAM</th>
+            <th>峰值 RAM</th>
+            <th>估算 Wh</th>
+            <th>連線 avg</th>
+          </tr></thead>
+          <tbody id="appsTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div id="claudeUsageArea" style="display:none;">
+      <div style="font-size:.72rem; color:var(--text-dim); margin-bottom:8px;">
+        從 Claude Desktop audit.jsonl 解析 · 累積至今每筆 API 呼叫的 token 用量
+      </div>
+      <div style="display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-bottom:14px;" id="claudeUsageSummary"></div>
+      <div class="chart-canvas-box" style="height:280px;"><canvas id="claudeUsageChart"></canvas></div>
+      <div style="font-size:.72rem; color:var(--text-secondary); margin:18px 0 6px 0; font-weight:600;">
+        📊 Model 用量分布
+      </div>
+      <div class="log-box" style="max-height:200px;">
+        <table>
+          <thead><tr>
+            <th>Model</th>
+            <th>呼叫數</th>
+            <th>Input</th>
+            <th>Output</th>
+            <th>Cache 建</th>
+            <th>Cache 讀</th>
+            <th>合計</th>
+          </tr></thead>
+          <tbody id="claudeUsageModelBody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div id="heatmapArea" style="display:none;">
+      <div class="heatmap-grid" id="heatmapGrid"></div>
+      <div class="heatmap-legend">
+        <span><span class="sw" style="background:var(--bg-card)"></span>無資料</span>
+        <span><span class="sw" style="background:rgba(71,85,105,0.4)"></span>0-2 閒置</span>
+        <span><span class="sw" style="background:rgba(34,197,94,0.5)"></span>2-8 輕度</span>
+        <span><span class="sw" style="background:rgba(234,179,8,0.7)"></span>8-20 一般</span>
+        <span><span class="sw" style="background:rgba(249,115,22,0.8)"></span>20-40 重度</span>
+        <span><span class="sw" style="background:rgba(239,68,68,0.9)"></span>40+ 滿載</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- STANDALONE: 功耗拆解 -->
+  <div class="chart-wrap">
+    <div style="font-size:.92rem; font-weight:600; margin-bottom:8px; display:flex; align-items:center; gap:6px;">⚡ 功耗拆解</div>
+    <div class="chart-legend" id="powerLegend"></div>
+    <div class="chart-canvas-box"><canvas id="powerChart"></canvas></div>
+  </div>
+
+  <!-- LOG TABLE (collapsible) -->
+  <details>
+    <summary>📋 最近 50 筆紀錄</summary>
+    <div class="log-box">
+      <table>
+        <thead><tr>
+          <th>時間</th><th>電量</th><th>狀態</th><th>⚡W</th><th>🔥</th>
+          <th>CPU%</th><th>℃</th><th>SoC W</th><th>MHz</th>
+          <th>MEM%</th><th>SSD℃</th><th>GPU%</th>
+        </tr></thead>
+        <tbody id="logBody"></tbody>
+      </table>
+    </div>
+  </details>
+
+  <div class="footer">系統監測 · 本機 dashboard</div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
+<script>
+  const TOKEN = new URLSearchParams(location.search).get('token') || '';
+  const apiUrl = (path) => path + (TOKEN ? '?token=' + encodeURIComponent(TOKEN) : '');
+
+  let allData = [];
+  let allAppData = [];
+  // 過濾顯示用 — 這些是 Windows 假 process,不是真的 app(System Idle Process 是 CPU 閒置時間,不是耗能)
+  const HIDE_APP_NAMES = new Set(['system idle process','idle','system','memory compression','registry','secure system']);
+  let currentRange = '1d';
+  let customFrom = null, customTo = null;
+  let currentTab = 'battery';
+  let compareMode = 'week';  // 'week' = 上週同日,'yesterday' = 前一天
+  const APP_INTERVAL_MIN = 30;  // 跟 battery_monitor.py APP_SNAPSHOT_EVERY_N_SAMPLES × 60s 對齊
+  let mainChart = null;
+  let powerChart = null;
+  let claudeStripChart = null;
+  let appsPieCharts = [];
+  const APP_TIME_BANDS = [
+    { key:'0_9',   from: 0, to: 9, label:'0-9 點 · 夜間 / 睡眠' },
+    { key:'9_13',  from: 9, to:13, label:'9-13 點 · 早上工作' },
+    { key:'13_18', from:13, to:18, label:'13-18 點 · 下午工作' },
+    { key:'18_24', from:18, to:24, label:'18-24 點 · 下班' },
+  ];
+  let claudeUsageChart = null;
+  let allClaudeUsage = null;
+  // 堆疊面積圖每個系列固定色,讓同一 app 在不同時段顏色一致
+  const APP_PALETTE = ['#06b6d4','#84cc16','#f97316','#a855f7','#14b8a6','#ec4899','#eab308','#3b82f6'];
+
+  const statusMap = {
+    charging:{text:'充電中',cls:'status-charging',color:'var(--green)'},
+    discharging:{text:'放電中',cls:'status-discharging',color:'var(--yellow)'},
+    full:{text:'已充滿',cls:'status-full',color:'var(--blue)'},
+    no_battery:{text:'無電池',cls:'',color:'var(--text-dim)'}
+  };
+  const colorByPct = p => p>60?'var(--green)':p>30?'var(--yellow)':'var(--red)';
+  // 分帶依 Lunar Lake 實際使用分布重新校準(2026-06-18)—— 讓熱力圖真的有色差
+  const intensityColor = v => v<=2?'rgba(71,85,105,0.4)':v<=8?'rgba(34,197,94,0.5)':v<=20?'rgba(234,179,8,0.7)':v<=40?'rgba(249,115,22,0.8)':'rgba(239,68,68,0.9)';
+  const intensityHexColor = v => v<=2?'var(--text-dim)':v<=8?'var(--green)':v<=20?'var(--yellow)':v<=40?'var(--orange)':'var(--red)';
+  const tempColor = t => t<50?'var(--green)':t<70?'var(--yellow)':t<85?'var(--orange)':'var(--red)';
+  const fmtSec = s => s===-1?'∞':s===-2?'計算中…':s<=0?'--':(Math.floor(s/3600)>0?Math.floor(s/3600)+'h '+Math.floor((s%3600)/60)+'m':Math.floor(s/60)+'m');
+
+  function showError(m){ const b=document.getElementById('errorBox'); b.textContent=m; b.style.display='block'; }
+  function clearError(){ document.getElementById('errorBox').style.display='none'; }
+
+  // 給尖銳的曲線(CPU 溫度、功耗)做移動平均,只影響視覺不動資料
+  // window=5 → 5 分鐘中位平均,把 1 分鐘採樣的 spike 磨平但保留分鐘級趨勢
+  function smooth(vals, window = 5){
+    if (!vals || vals.length === 0) return vals;
+    const half = Math.floor(window / 2);
+    const out = new Array(vals.length);
+    for (let i = 0; i < vals.length; i++) {
+      let sum = 0, cnt = 0;
+      const lo = Math.max(0, i - half);
+      const hi = Math.min(vals.length - 1, i + half);
+      for (let j = lo; j <= hi; j++) {
+        const v = vals[j];
+        if (v !== null && v !== undefined && !isNaN(v)) { sum += v; cnt++; }
+      }
+      out[i] = cnt > 0 ? sum / cnt : null;
+    }
+    return out;
+  }
+
+  // ---------- range / filter ----------
+  function getRangeBounds(){
+    if(currentRange==='custom' && customFrom && customTo){
+      return { min: new Date(customFrom+'T00:00:00').getTime(),
+               max: new Date(customTo+'T23:59:59.999').getTime() };
+    }
+    if(currentRange==='yesterday'){
+      const d=new Date(); d.setHours(0,0,0,0); d.setDate(d.getDate()-1);
+      const e=new Date(d); e.setHours(23,59,59,999);
+      return { min: d.getTime(), max: e.getTime() };
+    }
+    const days={'1d':1,'3d':3,'7d':7,'30d':30}[currentRange]||1;
+    const s=new Date(); s.setHours(0,0,0,0); s.setDate(s.getDate()-(days-1));
+    const e=new Date(); e.setHours(23,59,59,999);
+    return { min: s.getTime(), max: e.getTime() };
+  }
+  function filterByRange(data){
+    const {min,max} = getRangeBounds();
+    return data.filter(d => { const t = new Date(d.timestamp).getTime(); return t>=min && t<=max; });
+  }
+
+  // ---------- HERO + sections update ----------
+  function updateCards(latest){
+    // Hero 電池卡 — 充電/放電/已充滿狀態切換樣式 + 顯眼動畫
+    const card = document.getElementById('heroBatteryCard');
+    card.classList.remove('charging','discharging','full','no_battery');
+    if (latest.status) card.classList.add(latest.status);
+
+    const labelEl = document.getElementById('heroBatteryLabel');
+    if (latest.status === 'charging') labelEl.innerHTML = '⚡ 充電中';
+    else if (latest.status === 'discharging') labelEl.innerHTML = '🔋 放電中';
+    else if (latest.status === 'full') labelEl.innerHTML = '🔌 已充滿';
+    else labelEl.innerHTML = '🔋 電池';
+
+    const p = latest.percent;
+    document.getElementById('heroBattery').textContent = p>=0?p:'—';
+    document.getElementById('heroBattery').style.color = p>=0?colorByPct(p):'var(--text-dim)';
+    document.getElementById('heroBatterySub').textContent = (statusMap[latest.status]||{text:''}).text + (latest.plugged_in?' · 已接電源':' · 電池供電');
+
+    const tc = latest.cpu_package_temp_c;
+    document.getElementById('heroCpuTemp').textContent = tc>0?tc.toFixed(0):'—';
+    document.getElementById('heroCpuTemp').style.color = tc>0?tempColor(tc):'var(--text-dim)';
+    document.getElementById('heroCpuTempSub').textContent = tc>0?(tc<50?'涼':tc<70?'溫':tc<85?'熱':'過熱'):'LHM 未啟動';
+
+    const cpw = latest.cpu_platform_w;
+    const cw = latest.cpu_package_w;  // 仍存 CSV，hero/section 不再露出
+    document.getElementById('heroCpuW').textContent = cpw>0?cpw.toFixed(1):'—';
+    document.getElementById('heroCpuWSub').textContent = cpw>0?'CPU+RAM+IO 總和':'LHM 未啟動';
+
+    const it = latest.work_intensity;
+    document.getElementById('heroIntensity').textContent = it.toFixed(0);
+    document.getElementById('heroIntensity').style.color = intensityHexColor(it);
+    document.getElementById('heroIntensitySub').textContent = it<=2?'閒置':it<=8?'輕度':it<=20?'一般':it<=40?'重度':'滿載';
+
+    // Sections
+    document.getElementById('dBatt').textContent = (p>=0?p+'%':'—');
+    const st = statusMap[latest.status]||{text:latest.status,color:'var(--text-primary)'};
+    const dst = document.getElementById('dBattStatus');
+    dst.textContent = st.text; dst.style.color = st.color;
+    document.getElementById('dBattW').textContent = (latest.power_watts||0).toFixed(1)+' W';
+    document.getElementById('dBattLeft').textContent = fmtSec(latest.seconds_left);
+    const bh = latest.battery_health_pct;
+    const dBh = document.getElementById('dBattHealth');
+    if (bh > 0) {
+      dBh.textContent = bh.toFixed(1) + ' %';
+      dBh.style.color = bh >= 95 ? 'var(--green)' : bh >= 85 ? 'var(--yellow)' : bh >= 70 ? 'var(--orange)' : 'var(--red)';
+    } else {
+      dBh.textContent = '—';
+      dBh.style.color = 'var(--text-dim)';
+    }
+    document.getElementById('dBattBar').style.width = Math.max(0,p)+'%';
+    document.getElementById('dBattBar').style.background = colorByPct(p);
+
+    document.getElementById('dCpuPct').textContent = latest.cpu_percent.toFixed(0)+' %';
+    const curMHz = latest.cpu_freq_mhz, maxMHz = latest.cpu_max_clock_mhz;
+    document.getElementById('dCpuClock').textContent = maxMHz>0 ? (curMHz.toFixed(0)+' / '+maxMHz.toFixed(0)+' MHz') : (curMHz.toFixed(0)+' MHz');
+    document.getElementById('dCpuTemp').textContent = tc>0?tc.toFixed(0)+' °C':'—';
+    document.getElementById('dCpuPow').textContent = cpw>0 ? cpw.toFixed(1)+' W' : '—';
+    document.getElementById('dCpuBar').style.width = latest.cpu_percent+'%';
+
+    document.getElementById('dMem').textContent = latest.mem_percent.toFixed(0)+' %';
+    document.getElementById('dSsd').textContent = latest.ssd_temp_c>0?latest.ssd_temp_c.toFixed(0)+' °C':'—';
+
+    // SSD 健康度 — 100 = 全新,< 10 = 該換了
+    const life = latest.ssd_life_pct;
+    const dLife = document.getElementById('dSsdLife');
+    if (life > 0) {
+      dLife.textContent = life.toFixed(1) + ' %';
+      dLife.style.color = life >= 80 ? 'var(--green)' : life >= 50 ? 'var(--yellow)' : life >= 20 ? 'var(--orange)' : 'var(--red)';
+    } else { dLife.textContent = '—'; dLife.style.color = 'var(--text-dim)'; }
+
+    document.getElementById('dDiskR').textContent = latest.disk_read_mb_per_sec.toFixed(1)+' MB/s';
+    document.getElementById('dDiskW').textContent = latest.disk_write_mb_per_sec.toFixed(1)+' MB/s';
+    document.getElementById('dMemBar').style.width = latest.mem_percent+'%';
+
+    document.getElementById('dNetD').textContent = latest.recv_per_min.toFixed(2)+' MB/分';
+    document.getElementById('dNetU').textContent = latest.sent_per_min.toFixed(2)+' MB/分';
+    document.getElementById('dGpu').textContent = latest.gpu_load_pct>0?latest.gpu_load_pct.toFixed(0)+' %':'—';
+    const hs = latest.hotspot_active;
+    const dHs = document.getElementById('dHotspot');
+    dHs.textContent = hs ? ('ON × '+latest.hotspot_clients) : 'OFF';
+    dHs.style.color = hs ? 'var(--green)' : 'var(--text-dim)';
+    document.getElementById('dCount').textContent = allData.length;
+
+    document.getElementById('lastUpdate').textContent = latest.timestamp;
+  }
+
+  // ---------- main chart ----------
+  const chartOpts = {responsive:true, maintainAspectRatio:false, animation:{duration:300},
+    interaction:{mode:'index', intersect:false},
+    plugins:{legend:{display:false}, tooltip:{backgroundColor:'#1e293b', titleColor:'#e2e8f0', bodyColor:'#94a3b8', borderColor:'#334155', borderWidth:1}}};
+  const xScale = {type:'time', min:null, max:null,
+    time:{tooltipFormat:'MM/dd HH:mm:ss', displayFormats:{minute:'HH:mm', hour:'HH:mm', day:'MM/dd'}},
+    grid:{color:'rgba(30,41,59,0.5)'},
+    ticks:{color:'#475569', font:{family:'JetBrains Mono', size:10}}};
+
+  // Each tab defines its datasets (functions of filtered data array)
+  const TAB_DEFS = {
+    battery: {
+      legend: ['<span style="color:var(--blue)">● 電量%</span>', '<span style="color:var(--red)">● CPU °C</span>', '<span style="color:var(--text-dim)" id="cmpLegendLabel">┄ 上週同日電量(1天視圖對照)</span>'],
+      datasets: f => {
+        const ds = [
+          { label:'電量%', data:f.map(d=>d.percent>=0?d.percent:null),
+            borderColor:'#3b82f6',
+            backgroundColor:'rgba(59,130,246,0.08)',
+            borderWidth:3,
+            // 線段染色：充電段→綠、放電段→黃；瞬間就看得出來什麼時候在充
+            segment: {
+              borderColor: ctx => {
+                const i = ctx.p0DataIndex;
+                if (i == null || i >= f.length) return '#3b82f6';
+                return f[i].plugged_in ? '#22c55e' : '#eab308';
+              },
+              backgroundColor: ctx => {
+                const i = ctx.p0DataIndex;
+                if (i == null || i >= f.length) return 'rgba(59,130,246,0.08)';
+                return f[i].plugged_in ? 'rgba(34,197,94,0.12)' : 'rgba(234,179,8,0.08)';
+              }
+            },
+            pointBackgroundColor:f.map(d=>d.plugged_in?'#22c55e':'#eab308'),
+            pointBorderColor:f.map(d=>d.plugged_in?'#22c55e':'#eab308'),
+            pointRadius:0, pointHoverRadius:5, fill:true, tension:.3, yAxisID:'y', spanGaps:true },
+          { label:'CPU °C', data:smooth(f.map(d=>d.cpu_package_temp_c>0?d.cpu_package_temp_c:null)),
+            borderColor:'#ef4444', borderWidth:1.5, pointRadius:0, pointHoverRadius:4,
+            fill:false, tension:.3, yAxisID:'y1', spanGaps:true }
+        ];
+        // 對照組:1 天視圖時把「上週同日」或「前一天」電池曲線疊上(時間平移對齊到今天)
+        // compareMode 由使用者切換:
+        //   week     → 平日/週末耗電模式可能不同,星期幾對星期幾比較公平
+        //   yesterday→ 看「最近趨勢變化」最直接
+        if (currentRange === '1d') {
+          const offsetDays = compareMode === 'yesterday' ? 1 : 7;
+          const cmpLabel = compareMode === 'yesterday' ? '前一天電量' : '上週同日電量';
+          const yStart = new Date(); yStart.setHours(0,0,0,0); yStart.setDate(yStart.getDate() - offsetDays);
+          const yEnd = new Date(yStart); yEnd.setHours(23,59,59,999);
+          const shiftMs = offsetDays * 24 * 3600 * 1000;
+          const yPts = allData
+            .filter(d => {
+              const t = new Date(d.timestamp).getTime();
+              return t >= yStart.getTime() && t <= yEnd.getTime() && d.percent >= 0;
+            })
+            .map(d => ({
+              x: new Date(new Date(d.timestamp).getTime() + shiftMs).getTime(),
+              y: d.percent
+            }));
+          if (yPts.length > 0) {
+            ds.push({
+              label: cmpLabel,
+              data: yPts,
+              borderColor:'rgba(148,163,184,0.45)',
+              borderDash:[5,4],
+              borderWidth:1.5,
+              pointRadius:0,
+              pointHoverRadius:3,
+              fill:false,
+              tension:.3,
+              yAxisID:'y',
+              spanGaps:true
+            });
+          }
+        }
+        return ds;
+      },
+      scales: () => ({
+        y:{position:'left', min:0, max:100, ticks:{color:'#3b82f6', font:{family:'JetBrains Mono',size:10}, callback:v=>v+'%'}, grid:{color:'rgba(30,41,59,0.5)'}},
+        y1:{position:'right', min:0, max:100, ticks:{color:'#ef4444', font:{family:'JetBrains Mono',size:10}, callback:v=>v+'°C'}, grid:{display:false}}
+      })
+    },
+    thermal: {
+      legend: ['<span style="color:var(--red)">● CPU °C</span>', '<span style="color:var(--lime)">● SSD °C</span>'],
+      datasets: f => [
+        { label:'CPU °C', data:smooth(f.map(d=>d.cpu_package_temp_c>0?d.cpu_package_temp_c:null)), borderColor:'#ef4444', backgroundColor:'rgba(239,68,68,0.10)', borderWidth:2, pointRadius:0, pointHoverRadius:4, fill:true, tension:.3, spanGaps:true },
+        { label:'SSD °C', data:smooth(f.map(d=>d.ssd_temp_c>0?d.ssd_temp_c:null)), borderColor:'#84cc16', backgroundColor:'rgba(132,204,22,0.08)', borderWidth:1.5, pointRadius:0, pointHoverRadius:4, fill:false, tension:.3, spanGaps:true }
+      ],
+      scales: () => ({ y:{position:'left', min:0, max:100, ticks:{color:'#94a3b8', font:{family:'JetBrains Mono',size:10}, callback:v=>v+'°C'}, grid:{color:'rgba(30,41,59,0.5)'}} })
+    },
+    network: {
+      legend: ['<span style="color:var(--orange)">● ⬇️ 下載 MB/分</span>', '<span style="color:var(--pink)">● ⬆️ 上傳 MB/分</span>'],
+      datasets: f => [
+        { label:'下載', data:f.map(d=>d.recv_per_min), borderColor:'#f97316', backgroundColor:'rgba(249,115,22,0.15)', borderWidth:2, pointRadius:1, pointHoverRadius:4, fill:true, tension:.3 },
+        { label:'上傳', data:f.map(d=>d.sent_per_min), borderColor:'#ec4899', backgroundColor:'rgba(236,72,153,0.15)', borderWidth:2, pointRadius:1, pointHoverRadius:4, fill:true, tension:.3 }
+      ],
+      scales: () => ({ y:{position:'left', min:0, ticks:{color:'#f97316', font:{family:'JetBrains Mono',size:10}, callback:v=>v.toFixed(1)+'MB'}, grid:{color:'rgba(30,41,59,0.5)'}} })
+    },
+    intensity: {
+      legend: [
+        '<span style="color:var(--orange)">● 工作強度</span>',
+        '<span style="color:var(--cyan)">● CPU%</span>',
+        '<span style="color:var(--purple)">● GPU%</span>',
+        '<span style="color:var(--teal)">● 記憶體%</span>',
+        '<span style="color:var(--lime)">┄ 磁碟讀 MB/s</span>',
+        '<span style="color:var(--blue)">┄ 磁碟寫 MB/s</span>'
+      ],
+      datasets: f => [
+        // 主角：工作強度（橘色填色面積）
+        { label:'強度', data:smooth(f.map(d=>d.work_intensity)),
+          borderColor:'#f97316', backgroundColor:'rgba(249,115,22,0.18)',
+          borderWidth:2, pointRadius:0, pointHoverRadius:4, fill:true, tension:.3, yAxisID:'y' },
+        // CPU/GPU/RAM 細項（左軸 0-100%）
+        { label:'CPU%', data:smooth(f.map(d=>d.cpu_percent)),
+          borderColor:'#06b6d4', borderWidth:1.5,
+          pointRadius:0, pointHoverRadius:4, fill:false, tension:.3, yAxisID:'y' },
+        { label:'GPU%', data:smooth(f.map(d=>d.gpu_load_pct)),
+          borderColor:'#a855f7', borderWidth:1.5,
+          pointRadius:0, pointHoverRadius:4, fill:false, tension:.3, yAxisID:'y' },
+        { label:'記憶體%', data:smooth(f.map(d=>d.mem_percent)),
+          borderColor:'#14b8a6', borderWidth:1.5,
+          pointRadius:0, pointHoverRadius:4, fill:false, tension:.3, yAxisID:'y' },
+        // 磁碟 I/O（右軸 MB/s，虛線跟左軸的「%」做視覺區隔）
+        { label:'磁碟讀', data:smooth(f.map(d=>d.disk_read_mb_per_sec)),
+          borderColor:'rgba(132,204,22,0.85)', borderDash:[4,3], borderWidth:1.5,
+          pointRadius:0, pointHoverRadius:4, fill:false, tension:.3, yAxisID:'y1' },
+        { label:'磁碟寫', data:smooth(f.map(d=>d.disk_write_mb_per_sec)),
+          borderColor:'rgba(59,130,246,0.85)', borderDash:[4,3], borderWidth:1.5,
+          pointRadius:0, pointHoverRadius:4, fill:false, tension:.3, yAxisID:'y1' }
+      ],
+      scales: () => ({
+        y:{position:'left', min:0, max:100,
+           ticks:{color:'#94a3b8', font:{family:'JetBrains Mono',size:10}, callback:v=>v+'%'},
+           grid:{color:'rgba(30,41,59,0.5)'}},
+        y1:{position:'right', min:0,
+            ticks:{color:'#84cc16', font:{family:'JetBrains Mono',size:10}, callback:v=>v.toFixed(1)+'MB/s'},
+            grid:{display:false}}
+      })
+    },
+    apps: { isAppsTable: true },
+    claude_usage: { isClaudeUsage: true },
+    heatmap: { isHeatmap: true }
+  };
+
+  // ---------- Claude usage 渲染 ----------
+  async function fetchClaudeUsage(){
+    try {
+      const resp = await fetch(apiUrl('/api/claude-usage'));
+      if (resp.ok) allClaudeUsage = await resp.json();
+    } catch (e) { /* silent */ }
+  }
+
+  function fmtTokens(n){
+    if (n >= 1e9) return (n/1e9).toFixed(2) + ' B';
+    if (n >= 1e6) return (n/1e6).toFixed(2) + ' M';
+    if (n >= 1e3) return (n/1e3).toFixed(1) + ' k';
+    return n.toString();
+  }
+
+  function updateClaudeUsageView(){
+    if (!allClaudeUsage) return;
+    const tot = allClaudeUsage.totals || {};
+    const sumEl = document.getElementById('claudeUsageSummary');
+    // 「實際算錢的」= input + output + cache_create;cache_read 比較便宜分開放
+    const billable = (tot.input||0) + (tot.output||0) + (tot.cache_create||0);
+    const cards = [
+      { label: 'API 呼叫', value: (tot.calls||0).toLocaleString(), sub: allClaudeUsage.files_found + ' 個 audit 檔', color: 'var(--blue)' },
+      { label: '實算 tokens', value: fmtTokens(billable), sub: 'input + output + cache 建', color: 'var(--orange)' },
+      { label: 'Cache read', value: fmtTokens(tot.cache_read||0), sub: '吃便宜的快取次數', color: 'var(--green)' },
+      { label: '全部加總', value: fmtTokens(billable + (tot.cache_read||0)), sub: 'including cache reads', color: 'var(--purple)' },
+    ];
+    sumEl.innerHTML = cards.map(c => `
+      <div style="background:var(--bg-card); border:1px solid var(--border); border-radius:10px; padding:12px 14px;">
+        <div style="font-size:.65rem; color:var(--text-dim); text-transform:uppercase; letter-spacing:1px; margin-bottom:4px;">${c.label}</div>
+        <div style="font-family:'JetBrains Mono',monospace; font-size:1.4rem; font-weight:700; color:${c.color};">${c.value}</div>
+        <div style="font-size:.7rem; color:var(--text-secondary); margin-top:3px;">${c.sub}</div>
+      </div>
+    `).join('');
+
+    // 每日趨勢圖 — 堆疊柱:input + output + cache_create + cache_read
+    const days = allClaudeUsage.per_day || [];
+    const labels = days.map(d => d.date);
+    const datasets = [
+      { label: 'Input',        data: days.map(d => d.input),        backgroundColor: '#06b6d4', stack: 't' },
+      { label: 'Output',       data: days.map(d => d.output),       backgroundColor: '#f97316', stack: 't' },
+      { label: 'Cache create', data: days.map(d => d.cache_create), backgroundColor: '#eab308', stack: 't' },
+      { label: 'Cache read',   data: days.map(d => d.cache_read),   backgroundColor: '#84cc16', stack: 't' },
+    ];
+    const cfg = {
+      type: 'bar',
+      data: { labels, datasets },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        animation: { duration: 300 },
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { display: true, position: 'top', align: 'start',
+                    labels: { color: '#94a3b8', font:{size:11, family:'JetBrains Mono'}, boxWidth:10, boxHeight:10, padding:8 } },
+          tooltip: { backgroundColor:'#1e293b', titleColor:'#e2e8f0', bodyColor:'#94a3b8',
+                     borderColor:'#334155', borderWidth:1,
+                     callbacks: { label: ctx => ctx.dataset.label + ': ' + fmtTokens(ctx.parsed.y) } }
+        },
+        scales: {
+          x: { stacked: true, grid: { color:'rgba(30,41,59,0.5)' },
+               ticks: { color:'#475569', font:{family:'JetBrains Mono',size:10}, maxRotation: 45 } },
+          y: { stacked: true, position:'left', min: 0,
+               ticks: { color:'#94a3b8', font:{family:'JetBrains Mono',size:10}, callback: v => fmtTokens(v) },
+               grid: { color:'rgba(30,41,59,0.5)' } }
+        }
+      }
+    };
+    if (claudeUsageChart) claudeUsageChart.destroy();
+    claudeUsageChart = new Chart(document.getElementById('claudeUsageChart').getContext('2d'), cfg);
+
+    // Model 表
+    const tbody = document.getElementById('claudeUsageModelBody');
+    const models = Object.entries(allClaudeUsage.per_model || {}).sort((a,b) => b[1].calls - a[1].calls);
+    tbody.innerHTML = models.map(([name, m]) => {
+      const sum = m.input + m.output + m.cache_create + m.cache_read;
+      return `<tr>
+        <td style="color:var(--text-primary); font-weight:600">${name}</td>
+        <td style="color:var(--blue)">${m.calls.toLocaleString()}</td>
+        <td style="color:var(--cyan)">${fmtTokens(m.input)}</td>
+        <td style="color:var(--orange)">${fmtTokens(m.output)}</td>
+        <td style="color:var(--yellow)">${fmtTokens(m.cache_create)}</td>
+        <td style="color:var(--lime)">${fmtTokens(m.cache_read)}</td>
+        <td style="color:var(--purple); font-weight:700">${fmtTokens(sum)}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  // 聚合 app 資料 — filter by range,按 process 名稱合併,排序「估算 Wh」最高
+  function aggregateApps(rows){
+    const {min, max} = getRangeBounds();
+    const filtered = rows.filter(r => {
+      if (HIDE_APP_NAMES.has((r.process_name||'').toLowerCase())) return false;
+      const t = new Date(r.timestamp).getTime();
+      return t >= min && t <= max;
+    });
+    const hoursPerSample = APP_INTERVAL_MIN / 60;
+    const acc = {};
+    for (const r of filtered) {
+      const name = r.process_name;
+      if (!acc[name]) acc[name] = {
+        samples: 0, cpu_sum: 0, ram_sum: 0, ram_max: 0,
+        wh_sum: 0, conn_sum: 0, instance_max: 0
+      };
+      const a = acc[name];
+      a.samples += 1;
+      a.cpu_sum += r.cpu_pct;
+      a.ram_sum += r.ram_mb;
+      a.ram_max = Math.max(a.ram_max, r.ram_mb);
+      a.wh_sum += r.est_watts_avg * hoursPerSample;
+      a.conn_sum += r.conn_count;
+      a.instance_max = Math.max(a.instance_max, r.instance_count);
+    }
+    const summary = Object.entries(acc).map(([name, a]) => ({
+      name,
+      samples: a.samples,
+      avg_cpu_pct: a.cpu_sum / a.samples,
+      cpu_minutes: a.cpu_sum * APP_INTERVAL_MIN / 100,  // CPU%×分鐘 → 等效 CPU 分鐘
+      avg_ram_mb: a.ram_sum / a.samples,
+      max_ram_mb: a.ram_max,
+      total_wh: a.wh_sum,
+      avg_conn: a.conn_sum / a.samples,
+      instance_max: a.instance_max,
+    }));
+    summary.sort((a, b) => b.total_wh - a.total_wh);
+    return summary;
+  }
+
+  function fmtBytes(mb){
+    if (mb >= 1024) return (mb/1024).toFixed(1) + ' GB';
+    if (mb >= 1) return mb.toFixed(0) + ' MB';
+    return mb.toFixed(1) + ' MB';
+  }
+
+  // 4 個圓餅圖 — 按時段分(9-13/13-18/18-24/0-9),每個 pie 看該時段內 app 的 Wh 占比
+  // 全 4 個 pie 共用同一份「全 24 小時 top apps + 同色映射」,讓相同 app 在 4 個 pie 顏色一致
+  function rebuildAppsChart(){
+    const grid = document.getElementById('appsPiesGrid');
+    if (!grid) return;
+    appsPieCharts.forEach(c => { try { c.destroy(); } catch (_){} });
+    appsPieCharts = [];
+
+    const {min, max} = getRangeBounds();
+    const filtered = allAppData.filter(r => {
+      if (HIDE_APP_NAMES.has((r.process_name||'').toLowerCase())) return false;
+      const t = new Date(r.timestamp).getTime();
+      return t >= min && t <= max;
+    });
+
+    if (!filtered.length) {
+      grid.innerHTML = '<div style="grid-column:1/-1; text-align:center; padding:30px; color:var(--text-dim); font-size:.75rem;">尚無 app 快照資料(每 30 分鐘採樣一次,要跑一段時間才有)</div>';
+      return;
+    }
+
+    const hoursPerSample = APP_INTERVAL_MIN / 60;
+    // 全 24h 算每個 app 的累計 Wh,選 top 7 共用色票
+    const whByApp = {};
+    for (const r of filtered) {
+      whByApp[r.process_name] = (whByApp[r.process_name] || 0) + r.est_watts_avg * hoursPerSample;
+    }
+    const topApps = Object.entries(whByApp).sort((a,b) => b[1]-a[1]).slice(0, 7).map(e => e[0]);
+    const colorMap = {};
+    topApps.forEach((app, i) => { colorMap[app] = APP_PALETTE[i % APP_PALETTE.length]; });
+
+    // 為 4 個時段各組一個 pie
+    grid.innerHTML = APP_TIME_BANDS.map(b => `
+      <div style="background:var(--bg-card); border:1px solid var(--border); border-radius:10px; padding:12px 14px;">
+        <div style="display:flex; justify-content:space-between; align-items:baseline; margin-bottom:6px;">
+          <span style="font-size:.78rem; font-weight:600; color:var(--text-primary);">${b.label}</span>
+          <span style="font-size:.7rem; color:var(--text-secondary);" id="appsPieSummary_${b.key}">— Wh</span>
+        </div>
+        <div style="height:200px;"><canvas id="appsPieCanvas_${b.key}"></canvas></div>
+        <div id="appsPieLegend_${b.key}" style="display:flex; flex-wrap:wrap; gap:6px 10px; margin-top:8px; font-size:.65rem; color:var(--text-secondary);"></div>
+      </div>
+    `).join('');
+
+    APP_TIME_BANDS.forEach(b => {
+      // 這個 band 的所有 row
+      const bandRows = filtered.filter(r => {
+        const h = new Date(r.timestamp).getHours();
+        return h >= b.from && h < b.to;
+      });
+
+      // 聚合
+      const byApp = {};
+      for (const r of bandRows) {
+        byApp[r.process_name] = (byApp[r.process_name] || 0) + r.est_watts_avg * hoursPerSample;
+      }
+      // top apps 按全 24h 的順序排,其他 app 統一變「其他」(細項另外存)
+      const slices = [];
+      for (const app of topApps) {
+        const wh = byApp[app] || 0;
+        if (wh > 0) slices.push({ name: app, wh, color: colorMap[app] });
+      }
+      const otherDetail = [];
+      let otherWh = 0;
+      for (const [name, wh] of Object.entries(byApp)) {
+        if (!colorMap[name]) { otherWh += wh; otherDetail.push({ name, wh }); }
+      }
+      otherDetail.sort((a, b) => b.wh - a.wh);
+      if (otherWh > 0) slices.push({ name:'其他', wh: otherWh, color: 'rgba(148,163,184,0.6)', detail: otherDetail });
+
+      const totalWh = slices.reduce((s, x) => s + x.wh, 0);
+      const sumEl = document.getElementById('appsPieSummary_' + b.key);
+      if (sumEl) sumEl.textContent = totalWh.toFixed(2) + ' Wh · ' + bandRows.length + ' 樣本';
+
+      if (!slices.length || totalWh === 0) return;
+
+      const canvas = document.getElementById('appsPieCanvas_' + b.key);
+      const cfg = {
+        type: 'doughnut',
+        data: {
+          labels: slices.map(s => s.name),
+          datasets: [{
+            data: slices.map(s => s.wh),
+            backgroundColor: slices.map(s => s.color),
+            borderColor: '#0a0e17',
+            borderWidth: 2,
+          }]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          cutout: '55%',
+          animation: { duration: 400 },
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              backgroundColor:'#1e293b', titleColor:'#e2e8f0', bodyColor:'#94a3b8',
+              borderColor:'#334155', borderWidth:1,
+              callbacks: {
+                label: ctx => `${ctx.label}: ${ctx.parsed.toFixed(2)} Wh (${(ctx.parsed/totalWh*100).toFixed(1)}%)`,
+                afterLabel: ctx => {
+                  const s = slices[ctx.dataIndex];
+                  if (s && s.detail && s.detail.length) {
+                    return ['', '其他包含(top 5):'].concat(
+                      s.detail.slice(0, 5).map(d => `  · ${d.name}: ${d.wh.toFixed(2)} Wh`)
+                    );
+                  }
+                  return '';
+                }
+              }
+            }
+          }
+        }
+      };
+      appsPieCharts.push(new Chart(canvas.getContext('2d'), cfg));
+
+      // 自訂 legend(顯示前 5 大 + 百分比)+ 其他細項展開
+      const legendEl = document.getElementById('appsPieLegend_' + b.key);
+      let legendHtml = slices.slice(0, 7).map(s => `
+        <span style="display:inline-flex; align-items:center; gap:4px;">
+          <span style="width:9px; height:9px; border-radius:2px; background:${s.color};"></span>
+          ${s.name} ${(s.wh/totalWh*100).toFixed(0)}%
+        </span>
+      `).join('');
+      // 「其他」細項直接列在下方,不用 hover 才看得到
+      if (otherDetail.length) {
+        const top5 = otherDetail.slice(0, 5);
+        legendHtml += `
+          <div style="flex-basis:100%; margin-top:6px; padding-top:6px; border-top:1px dashed var(--border); font-size:.62rem; color:var(--text-dim);">
+            <span style="color:rgba(148,163,184,0.85);">其他(${otherDetail.length}個 app)包含:</span>
+            ${top5.map(d => `<span style="margin-left:6px;">${d.name} ${d.wh.toFixed(2)} Wh</span>`).join(' ·')}
+            ${otherDetail.length > 5 ? ` <span style="margin-left:6px;">...+${otherDetail.length-5}</span>` : ''}
+          </div>
+        `;
+      }
+      legendEl.innerHTML = legendHtml;
+    });
+  }
+
+  function updateAppsTable(){
+    const tbody = document.getElementById('appsTableBody');
+    if (!allAppData.length) {
+      tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:24px; color:var(--text-dim);">尚無 app 快照資料(需運行 ≥30 分鐘才會有第一筆)</td></tr>';
+      return;
+    }
+    const summary = aggregateApps(allAppData);
+    if (!summary.length) {
+      tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:24px; color:var(--text-dim);">此區間內無資料</td></tr>';
+      return;
+    }
+    const maxWh = Math.max(...summary.map(s => s.total_wh)) || 1;
+    tbody.innerHTML = summary.map(s => {
+      const barPct = Math.min(100, (s.total_wh / maxWh) * 100);
+      const whColor = s.total_wh > maxWh*0.5 ? 'var(--red)' : s.total_wh > maxWh*0.2 ? 'var(--orange)' : 'var(--yellow)';
+      return `<tr>
+        <td style="color:var(--text-primary); font-weight:600">${s.name}</td>
+        <td style="color:var(--text-dim)">×${s.instance_max}</td>
+        <td style="color:var(--text-dim)">${s.samples}</td>
+        <td style="color:var(--cyan)">${s.cpu_minutes.toFixed(1)}</td>
+        <td style="color:var(--teal)">${fmtBytes(s.avg_ram_mb)}</td>
+        <td style="color:var(--lime)">${fmtBytes(s.max_ram_mb)}</td>
+        <td style="color:${whColor}; font-weight:700; position:relative;">
+          <div style="position:absolute; left:0; top:0; bottom:0; width:${barPct}%; background:${whColor}; opacity:.12; z-index:0;"></div>
+          <span style="position:relative; z-index:1;">${s.total_wh.toFixed(2)}</span>
+        </td>
+        <td style="color:var(--purple)">${s.avg_conn.toFixed(1)}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  function rebuildChart(){
+    const def = TAB_DEFS[currentTab];
+    const canvasBox = document.getElementById('chartCanvasBox');
+    const heatArea = document.getElementById('heatmapArea');
+    const appsArea = document.getElementById('appsArea');
+    const claudeUsageArea = document.getElementById('claudeUsageArea');
+    const legendEl = document.getElementById('chartLegend');
+    // 對照組切換只在「電池 tab + 1 天視圖」才顯示(其他情境沒對照組概念)
+    const cmpToggle = document.getElementById('compareToggle');
+    if (cmpToggle) cmpToggle.style.display = (currentTab === 'battery' && currentRange === '1d') ? '' : 'none';
+
+    // 熱力圖 tab：藏 canvas、顯示熱力圖網格
+    if (def.isHeatmap) {
+      canvasBox.style.display = 'none';
+      heatArea.style.display = '';
+      appsArea.style.display = 'none';
+      claudeUsageArea.style.display = 'none';
+      legendEl.innerHTML = '<span style="color:var(--text-dim)">每格 = 1 小時平均工作強度 · 滑鼠移上去看詳細</span>';
+      updateHeatmap(filterByRange(allData));
+      rebuildClaudeStrip();
+      return;
+    }
+
+    // Apps tab：藏主 canvas、顯示 app 堆疊面積圖 + 累計排行表
+    if (def.isAppsTable) {
+      canvasBox.style.display = 'none';
+      heatArea.style.display = 'none';
+      appsArea.style.display = '';
+      claudeUsageArea.style.display = 'none';
+      legendEl.innerHTML = '<span style="color:var(--text-dim)">4 個時段圓餅 = 各時段 app 的 Wh 占比 · 相同 app 顏色一致 · 下方表格 = 全 24 小時累計</span>';
+      rebuildAppsChart();
+      updateAppsTable();
+      rebuildClaudeStrip();
+      return;
+    }
+
+    // Claude usage tab：從 audit.jsonl 拉 token 用量(on-demand,server 端有 60s cache)
+    if (def.isClaudeUsage) {
+      canvasBox.style.display = 'none';
+      heatArea.style.display = 'none';
+      appsArea.style.display = 'none';
+      claudeUsageArea.style.display = '';
+      legendEl.innerHTML = '<span style="color:var(--text-dim)">堆疊柱 = 每天 token 量 · input/output/cache 建/cache 讀 分色</span>';
+      fetchClaudeUsage().then(updateClaudeUsageView);
+      rebuildClaudeStrip();
+      return;
+    }
+
+    canvasBox.style.display = '';
+    heatArea.style.display = 'none';
+    appsArea.style.display = 'none';
+    claudeUsageArea.style.display = 'none';
+
+    const f = filterByRange(allData);
+    const labels = f.map(d => new Date(d.timestamp));
+    const bounds = getRangeBounds();
+    xScale.min = bounds.min; xScale.max = bounds.max;
+    legendEl.innerHTML = def.legend.join(' ');
+    // 電池 tab 的 legend 對照組文字要跟著 compareMode 走
+    if (currentTab === 'battery') {
+      const lblEl = document.getElementById('cmpLegendLabel');
+      if (lblEl) lblEl.textContent = '┄ ' + (compareMode === 'yesterday' ? '前一天' : '上週同日') + '電量(1天視圖對照)';
+    }
+
+    const cfg = {
+      type:'line',
+      data: { labels, datasets: def.datasets(f) },
+      options: { ...chartOpts, scales: { x: xScale, ...def.scales() } }
+    };
+    if (mainChart) mainChart.destroy();
+    mainChart = new Chart(document.getElementById('mainChart').getContext('2d'), cfg);
+    rebuildClaudeStrip();
+  }
+
+  // Claude 活躍帶 — 跟電池曲線同時間軸,只在電池 tab 顯示
+  function rebuildClaudeStrip(){
+    const stripBox = document.getElementById('claudeStripBox');
+    if (currentTab !== 'battery') {
+      stripBox.style.display = 'none';
+      if (claudeStripChart) { claudeStripChart.destroy(); claudeStripChart = null; }
+      return;
+    }
+    stripBox.style.display = '';
+
+    const f = filterByRange(allData);
+    const labels = f.map(d => new Date(d.timestamp));
+    const rawValues = f.map(d => Math.max(0, d.claude_cpu_pct || 0));
+    // 全高色帶 — 高度固定,純用顏色表達活躍程度,看一眼就知道哪段在忙
+    const constData = rawValues.map(() => 1);
+    const colorForIdx = i => {
+      const v = rawValues[i] || 0;
+      return v < 3  ? 'rgba(71,85,105,0.55)'      // 閒置:深灰藍
+           : v < 8  ? 'rgba(132,204,22,0.75)'      // 輕度低:萊姆綠
+           : v < 20 ? 'rgba(234,179,8,0.85)'       // 輕度:黃
+           : v < 40 ? 'rgba(249,115,22,0.92)'       // 中:橘
+                   : 'rgba(239,68,68,0.96)';        // 高負載:紅
+    };
+    const bounds = getRangeBounds();
+
+    const cfg = {
+      type: 'line',
+      data: {
+        labels,
+        datasets: [{
+          label: 'Claude',
+          data: constData,
+          borderColor: 'transparent',
+          backgroundColor: 'rgba(71,85,105,0.55)',
+          borderWidth: 0,
+          fill: 'origin',
+          pointRadius: 0,
+          pointHoverRadius: 5,
+          stepped: true,
+          spanGaps: true,
+          segment: {
+            backgroundColor: ctx => colorForIdx(ctx.p0DataIndex),
+            borderColor: ctx => colorForIdx(ctx.p0DataIndex)
+          }
+        }]
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        animation: false,
+        interaction: { mode: 'index', intersect: false },
+        // 左右各補一塊跟主圖 Y 軸寬度差不多的 padding,讓 strip 時間軸視覺對齊
+        layout: { padding: { left: 42, right: 42, top: 0, bottom: 0 } },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            backgroundColor: '#1e293b', titleColor: '#e2e8f0', bodyColor: '#94a3b8',
+            borderColor: '#334155', borderWidth: 1,
+            displayColors: false,
+            callbacks: {
+              title: ctx => labels[ctx[0].dataIndex].toLocaleString(),
+              label: ctx => {
+                const v = rawValues[ctx.dataIndex] || 0;
+                const state = v < 3 ? '閒置' : v < 8 ? '輕度低' : v < 20 ? '輕度' : v < 40 ? '中' : '高負載';
+                return `Claude ${v.toFixed(1)}% · ${state}`;
+              }
+            }
+          }
+        },
+        scales: {
+          x: { type: 'time', min: bounds.min, max: bounds.max, display: false },
+          // y 固定 0-1,所有資料都是 1 → 永遠撐滿全高
+          y: { min: 0, max: 1, display: false }
+        }
+      }
+    };
+    if (claudeStripChart) claudeStripChart.destroy();
+    claudeStripChart = new Chart(document.getElementById('claudeStrip').getContext('2d'), cfg);
+  }
+
+  // 獨立的「功耗拆解」圖（常駐在 tab 區下方）
+  const powerXScale = {type:'time', min:null, max:null,
+    time:{tooltipFormat:'MM/dd HH:mm:ss', displayFormats:{minute:'HH:mm', hour:'HH:mm', day:'MM/dd'}},
+    grid:{color:'rgba(30,41,59,0.5)'},
+    ticks:{color:'#475569', font:{family:'JetBrains Mono', size:10}}};
+
+  function rebuildPowerChart(){
+    const f = filterByRange(allData);
+    const labels = f.map(d => new Date(d.timestamp));
+    const bounds = getRangeBounds();
+    powerXScale.min = bounds.min; powerXScale.max = bounds.max;
+    document.getElementById('powerLegend').innerHTML =
+      '<span style="color:rgba(234,179,8,0.45)">┄ 電池流動 W (對照)</span> ' +
+      '<span style="color:var(--orange)">● SoC 總 W (CPU+RAM+IO)</span>';
+
+    const datasets = [
+      { label:'電池W', data:smooth(f.map(d=>d.power_watts||0)),
+        borderColor:'rgba(234,179,8,0.35)', backgroundColor:'rgba(234,179,8,0.03)',
+        borderWidth:1, borderDash:[2,3], pointRadius:0, pointHoverRadius:3,
+        fill:true, tension:.3 },
+      { label:'SoC總W', data:smooth(f.map(d=>d.cpu_platform_w>0?d.cpu_platform_w:null)),
+        borderColor:'#f97316', backgroundColor:'rgba(249,115,22,0.15)',
+        borderWidth:2.5, pointRadius:0, pointHoverRadius:5,
+        fill:true, tension:.3, spanGaps:true }
+    ];
+    const cfg = {
+      type:'line',
+      data: { labels, datasets },
+      options: { ...chartOpts,
+        scales: { x: powerXScale,
+          y: {position:'left', min:0, max:50, ticks:{color:'#f97316', font:{family:'JetBrains Mono',size:10}, callback:v=>v+'W'}, grid:{color:'rgba(30,41,59,0.5)'}}
+        }
+      }
+    };
+    if (powerChart) powerChart.destroy();
+    powerChart = new Chart(document.getElementById('powerChart').getContext('2d'), cfg);
+  }
+
+  function setTab(t){
+    currentTab = t;
+    document.querySelectorAll('.chart-tabs button').forEach(b=>b.classList.remove('active'));
+    document.getElementById('tab'+t).classList.add('active');
+    rebuildChart();
+  }
+
+  // ---------- heatmap ----------
+  function updateHeatmap(data){
+    const grid = document.getElementById('heatmapGrid');
+    if(!data.length){ grid.innerHTML=''; return; }
+    const buckets = {};
+    for(const d of data){
+      const t = new Date(d.timestamp);
+      const dk = t.getFullYear()+'-'+String(t.getMonth()+1).padStart(2,'0')+'-'+String(t.getDate()).padStart(2,'0');
+      const h = t.getHours();
+      if(!buckets[dk]) buckets[dk]={};
+      if(!buckets[dk][h]) buckets[dk][h]=[];
+      buckets[dk][h].push(d.work_intensity);
+    }
+    const days = Object.keys(buckets).sort();
+    if(!days.length){ grid.innerHTML=''; return; }
+    grid.style.gridTemplateColumns = `40px repeat(${days.length}, minmax(16px, 1fr))`;
+    let html = '<div class="hlabel"></div>';
+    for(const d of days){ const dt=new Date(d+'T12:00:00'); html += `<div class="hlabel">${dt.getMonth()+1}/${dt.getDate()}</div>`; }
+    for(let h=0; h<24; h++){
+      html += `<div class="hlabel left">${String(h).padStart(2,'0')}</div>`;
+      for(const d of days){
+        const vs = buckets[d] && buckets[d][h];
+        if(!vs || !vs.length){ html += `<div class="hcell" title="${d} ${h}:00 無資料"></div>`; }
+        else{
+          const avg = vs.reduce((a,b)=>a+b,0)/vs.length;
+          const mx = Math.max(...vs);
+          html += `<div class="hcell" style="background:${intensityColor(avg)}" title="${d} ${h}:00 — 平均 ${avg.toFixed(1)} (峰 ${mx.toFixed(1)}, ${vs.length} 筆)"></div>`;
+        }
+      }
+    }
+    grid.innerHTML = html;
+  }
+
+  // ---------- log table ----------
+  function updateLog(data){
+    const tbody = document.getElementById('logBody');
+    const recent = data.slice(-50).reverse();
+    tbody.innerHTML = recent.map(d => {
+      const st = statusMap[d.status] || {text:d.status, cls:''};
+      const pctTxt = d.percent>=0 ? d.percent+'%' : '—';
+      return `<tr>
+        <td>${d.timestamp}</td>
+        <td style="color:${colorByPct(d.percent)}">${pctTxt}</td>
+        <td><span class="status-badge ${st.cls}">${st.text}</span></td>
+        <td style="color:var(--yellow)">${(d.power_watts||0).toFixed(1)}</td>
+        <td style="color:${intensityHexColor(d.work_intensity)};font-weight:700">${d.work_intensity.toFixed(0)}</td>
+        <td style="color:var(--red)">${d.cpu_percent.toFixed(0)}</td>
+        <td style="color:${d.cpu_package_temp_c>0?tempColor(d.cpu_package_temp_c):'var(--text-dim)'}">${d.cpu_package_temp_c>0?d.cpu_package_temp_c.toFixed(0):'—'}</td>
+        <td style="color:var(--orange)">${d.cpu_platform_w>0?d.cpu_platform_w.toFixed(1):'—'}</td>
+        <td style="color:var(--text-dim)">${d.cpu_max_clock_mhz>0?d.cpu_max_clock_mhz.toFixed(0):'—'}</td>
+        <td style="color:var(--teal)">${d.mem_percent.toFixed(0)}</td>
+        <td style="color:var(--lime)">${d.ssd_temp_c>0?d.ssd_temp_c.toFixed(0):'—'}</td>
+        <td style="color:var(--purple)">${d.gpu_load_pct>0?d.gpu_load_pct.toFixed(0):'—'}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  // ---------- 對照組切換 ----------
+  function setCompareMode(m){
+    compareMode = m;
+    ['week','yesterday'].forEach(k => {
+      const el = document.getElementById('cmp_' + k);
+      if (el) el.classList.toggle('active', k === m);
+    });
+    rebuildChart();
+  }
+
+  // ---------- range buttons ----------
+  function setRange(r){
+    currentRange=r; customFrom=null; customTo=null;
+    document.getElementById('dateFrom').value=''; document.getElementById('dateTo').value='';
+    document.querySelectorAll('.range-bar button').forEach(b=>b.classList.remove('active'));
+    const el=document.getElementById('btn'+r); if(el) el.classList.add('active');
+    rebuildChart();
+    rebuildPowerChart();
+  }
+  function applyDateRange(){
+    const f=document.getElementById('dateFrom').value, t=document.getElementById('dateTo').value;
+    if(!f||!t){ alert('請選擇起始和結束日期'); return; }
+    if(f>t){ alert('起始日期不能大於結束日期'); return; }
+    currentRange='custom'; customFrom=f; customTo=t;
+    document.querySelectorAll('.range-bar button').forEach(b=>b.classList.remove('active'));
+    document.getElementById('btnCustom').classList.add('active');
+    rebuildChart();
+    rebuildPowerChart();
+  }
+
+  // ---------- parse ----------
+  function parseRow(r){
+    const interval = parseInt(r.interval_seconds||60) || 60;
+    const norm = 60/interval;
+    const dr = parseFloat(r.disk_read_mb||0);
+    const dw = parseFloat(r.disk_write_mb||0);
+    return {
+      timestamp: r.timestamp,
+      percent: parseInt(r.percent),
+      status: r.status,
+      plugged_in: r.plugged_in===true || r.plugged_in==='True',
+      seconds_left: parseInt(r.seconds_left),
+      power_watts: parseFloat(r.power_watts||0),
+      sent_per_min: parseFloat(r.net_sent_mb||0)*norm,
+      recv_per_min: parseFloat(r.net_recv_mb||0)*norm,
+      cpu_percent: parseFloat(r.cpu_percent||0),
+      cpu_freq_mhz: parseFloat(r.cpu_freq_mhz||0),
+      mem_percent: parseFloat(r.mem_percent||0),
+      disk_read_mb: dr,
+      disk_write_mb: dw,
+      disk_read_mb_per_sec: dr/interval,
+      disk_write_mb_per_sec: dw/interval,
+      work_intensity: parseFloat(r.work_intensity||0),
+      hotspot_active: r.hotspot_active===true || r.hotspot_active==='True',
+      hotspot_clients: parseInt(r.hotspot_clients||0),
+      cpu_package_temp_c: parseFloat(r.cpu_package_temp_c||0),
+      cpu_package_w: parseFloat(r.cpu_package_w||0),
+      cpu_platform_w: parseFloat(r.cpu_platform_w||0),
+      cpu_max_clock_mhz: parseFloat(r.cpu_max_clock_mhz||0),
+      ssd_temp_c: parseFloat(r.ssd_temp_c||0),
+      gpu_load_pct: parseFloat(r.gpu_load_pct||0),
+      ssd_life_pct: parseFloat(r.ssd_life_pct||0),
+      ssd_used_space_pct: parseFloat(r.ssd_used_space_pct||0),
+      ssd_data_written_gb: parseFloat(r.ssd_data_written_gb||0),
+      ssd_power_on_hours: parseFloat(r.ssd_power_on_hours||0),
+      battery_health_pct: parseFloat(r.battery_health_pct||0),
+      claude_cpu_pct: parseFloat(r.claude_cpu_pct||0),
+    };
+  }
+
+  function parseAppRow(r){
+    return {
+      timestamp: r.timestamp,
+      process_name: r.process_name,
+      instance_count: parseInt(r.instance_count||0),
+      cpu_pct: parseFloat(r.cpu_pct||0),
+      ram_mb: parseFloat(r.ram_mb||0),
+      est_watts_avg: parseFloat(r.est_watts_avg||0),
+      conn_count: parseInt(r.conn_count||0),
+    };
+  }
+
+  // ---------- fetch ----------
+  async function fetchData(){
+    try {
+      const resp = await fetch(apiUrl('/api/battery'));
+      if(resp.status===401){ showError('未授權:URL 需要 ?token=...'); return; }
+      if(!resp.ok){ showError('讀取失敗 HTTP '+resp.status); return; }
+      const raw = await resp.json();
+      allData = raw.map(parseRow);
+      clearError();
+
+      // 順便抓 app snapshot 資料(失敗不擋主流程)
+      try {
+        const respApps = await fetch(apiUrl('/api/apps'));
+        if (respApps.ok) {
+          const rawApps = await respApps.json();
+          allAppData = rawApps.map(parseAppRow);
+        }
+      } catch (e) { /* ignore — apps tab 會顯示「無資料」 */ }
+
+      if(allData.length>0){
+        const latest = allData[allData.length-1];
+        updateCards(latest);
+        rebuildChart();
+        rebuildPowerChart();
+        updateLog(allData);
+        document.getElementById('cpuModel').textContent = '監測中 · 每分鐘採樣 · '+allData.length+' 筆';
+      }
+    } catch(e){
+      showError('讀取失敗:'+e.message);
+      console.error(e);
+    }
+  }
+
+  fetchData();
+  setInterval(fetchData, 10000);
+</script>
+</body>
+</html>
