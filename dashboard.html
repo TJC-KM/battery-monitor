@@ -121,6 +121,27 @@
   .cc-session-select.filtered { border-color:var(--blue); color:var(--blue); }
   #claudeUsageSessionBody tr { cursor:pointer; }
   #claudeUsageSessionBody tr.selected td { background:var(--blue-dim); }
+  .cc-rank-row { display:grid; grid-template-columns:20px minmax(0,1.3fr) minmax(90px,2fr) 54px 74px 64px; grid-template-areas:'no name bar pct val calls'; align-items:center; gap:10px; padding:6px 8px; border-radius:6px; font-size:.75rem; cursor:pointer; }
+  .cc-rank-no { grid-area:no; } .cc-rank-name { grid-area:name; } .cc-rank-bar { grid-area:bar; } .cc-rank-pct { grid-area:pct; } .cc-rank-val { grid-area:val; } .cc-rank-calls { grid-area:calls; }
+  @media (max-width:640px) {  /* 手機:名稱一行,比例條和數字一行 */
+    .cc-rank-row { grid-template-columns:16px minmax(0,1fr) 46px 64px 58px; grid-template-areas:'no name name name name' '. bar pct val calls'; gap:3px 8px; }
+  }
+  .cc-rank-row:hover { background:var(--bg-card-hover); }
+  .cc-rank-row.selected { background:var(--blue-dim); }
+  .cc-rank-row.other { cursor:default; color:var(--text-dim); }
+  .cc-rank-row.other:hover { background:transparent; }
+  .cc-rank-no { color:var(--text-dim); font-family:'JetBrains Mono',monospace; text-align:right; }
+  .cc-rank-name { min-width:0; }
+  .cc-rank-name .t { color:var(--text-primary); font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .cc-rank-name .f { color:var(--text-dim); font-size:.68rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .cc-rank-bar { height:10px; background:var(--border); border-radius:5px; overflow:hidden; }
+  .cc-rank-bar div { height:100%; background:var(--purple); border-radius:5px; }
+  .cc-rank-row.other .cc-rank-bar div { background:var(--text-dim); }
+  .cc-rank-pct { font-family:'JetBrains Mono',monospace; font-weight:700; color:var(--purple); text-align:right; }
+  .cc-rank-val { font-family:'JetBrains Mono',monospace; color:var(--text-primary); text-align:right; }
+  .cc-rank-calls { font-family:'JetBrains Mono',monospace; color:var(--blue); text-align:right; font-size:.7rem; }
+  .cc-rank-pct, .cc-rank-val, .cc-rank-calls { white-space:nowrap; }
+  .cc-rank-row.other .cc-rank-pct, .cc-rank-row.other .cc-rank-val, .cc-rank-row.other .cc-rank-calls { color:var(--text-dim); }
   .chart-legend { display:flex; gap:14px; font-size:.72rem; color:var(--text-secondary); margin-bottom:6px; flex-wrap:wrap; }
   .chart-legend span::before { content:''; display:inline-block; width:12px; height:3px; border-radius:2px; margin-right:5px; vertical-align:middle; background:var(--blue); }
   .chart-canvas-box { position:relative; height:320px; }
@@ -326,6 +347,14 @@
       </div>
       <div style="display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-bottom:14px;" id="claudeUsageSummary"></div>
       <div class="chart-canvas-box" style="height:280px;"><canvas id="claudeUsageChart"></canvas></div>
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:18px 0 2px 0;">
+        <div style="font-size:.72rem; color:var(--text-secondary); font-weight:600;" id="claudeRankTitle">🏆 用量前幾名 Session</div>
+        <div class="compare-toggle" style="margin-bottom:0;"><button id="claudeRankClear" onclick="setClaudeRankKey(null)" style="display:none;">✕ 回到最後一天</button></div>
+        <span style="flex:1;"></span>
+        <span style="font-size:.7rem; color:var(--text-secondary);" id="claudeRankSub"></span>
+      </div>
+      <div style="font-size:.68rem; color:var(--text-dim); margin-bottom:6px;">比例 = 佔這段時間全部 tokens（含 cache read）· 點圖上的長條換看那一段 · 點 session 只看它</div>
+      <div id="claudeRankBody"></div>
       <div style="font-size:.72rem; color:var(--text-secondary); margin:18px 0 6px 0; font-weight:600;">
         📊 Model 用量分布
       </div>
@@ -767,6 +796,8 @@
   let claudeSessionFilter = '';   // '' = 全部
   let claudeSessionOptionsKey = '';
   let claudeUnitPick = null;      // 'hour' | 'day' | 'month';null = 依期間自動,換期間就回到自動
+  let claudeRankKey = null;       // 排行看哪一段(圖上點的長條 key);null = 期間最後一天
+  let claudeLastView = null;
   const CC_UNIT_NAME = { hour: '小時', day: '天', month: '月' };
   const CC_FIELDS = ['calls','input','output','cache_create','cache_read'];
   const ccZero = () => ({ calls:0, input:0, output:0, cache_create:0, cache_read:0 });
@@ -849,8 +880,60 @@
   }
 
   function setClaudeUnit(u){
-    claudeUnitPick = u;
+    claudeUnitPick = u; claudeRankKey = null;
     updateClaudeUsageView();
+  }
+
+  // ---------- 用量前幾名 session:預設期間最後一天(通常就是今天),點圖上的長條換成那一段 ----------
+  const CC_RANK_TOP = 5;
+  function setClaudeRankKey(k){
+    claudeRankKey = k;
+    if (claudeUsageChart) claudeUsageChart.update('none');  // 重畫長條的明暗
+    if (claudeLastView) renderClaudeRanking(claudeLastView);
+  }
+
+  function renderClaudeRanking(view){
+    const sessions = allClaudeUsage.sessions || [];
+    const end = Math.min(getRangeBounds().max, Date.now());
+    const target = claudeRankKey && view.buckets.find(b => b.key === claudeRankKey);
+    const seg = target || ccSlots('day', end, end)[0];
+    // row key 是 'YYYY-MM-DD HH',月 / 日 / 小時的 key 剛好都是它的開頭
+    const per = {}, tot = ccZero();
+    for (const r of (allClaudeUsage.rows || [])) {
+      if (!r[0].startsWith(seg.key)) continue;
+      ccAdd(per[r[1]] ||= ccZero(), r);
+      ccAdd(tot, r);
+    }
+    const list = Object.entries(per).map(([i, v]) => ({ ...sessions[i], ...v })).sort((a, b) => ccTotal(b) - ccTotal(a));
+    const all = ccTotal(tot);
+    document.getElementById('claudeRankTitle').textContent = `🏆 用量前幾名 Session · ${seg ? seg.title : ''}`;
+    document.getElementById('claudeRankClear').style.display = target ? '' : 'none';
+    document.getElementById('claudeRankSub').textContent = all
+      ? `合計 ${fmtTokens(all)} tokens · ${tot.calls.toLocaleString()} 則回覆 · ${list.length} 個 session` : '';
+    const box = document.getElementById('claudeRankBody');
+    if (!all) {
+      box.innerHTML = '<div style="font-size:.75rem; color:var(--text-dim); padding:8px;">這段時間沒有用 Claude Code</div>';
+      return;
+    }
+    const top = list.length > CC_RANK_TOP + 1 ? list.slice(0, CC_RANK_TOP) : list;
+    const rest = list.slice(top.length);
+    const pctText = v => { const p = v / all * 100; return p > 0 && p < 0.1 ? '<0.1%' : p.toFixed(1) + '%'; };
+    const row = (no, title, sub, v, calls, attrs) => `<div ${attrs}>
+        <span class="cc-rank-no">${no}</span>
+        <div class="cc-rank-name"><div class="t">${title}</div><div class="f">${sub}</div></div>
+        <div class="cc-rank-bar"><div style="width:${(v / all * 100).toFixed(2)}%"></div></div>
+        <span class="cc-rank-pct">${pctText(v)}</span>
+        <span class="cc-rank-val">${fmtTokens(v)}</span>
+        <span class="cc-rank-calls">${calls.toLocaleString()} 則</span>
+      </div>`;
+    let html = top.map((s, i) => row(i + 1, escHtml(s.title),
+        escHtml(ccFolder(s.cwd)) + (s.archived ? ' · 原始紀錄已清除' : ''), ccTotal(s), s.calls,
+        `class="cc-rank-row${s.id === claudeSessionFilter ? ' selected' : ''}" data-id="${escHtml(s.id)}" onclick="setClaudeSessionFilter(this.dataset.id === claudeSessionFilter ? '' : this.dataset.id)"`)).join('');
+    if (rest.length) {
+      const o = rest.reduce((a, s) => { a.v += ccTotal(s); a.calls += s.calls; return a; }, { v: 0, calls: 0 });
+      html += row('', `其他 ${rest.length} 個 session`, '', o.v, o.calls, 'class="cc-rank-row other"');
+    }
+    box.innerHTML = html;
   }
 
   function renderClaudeSessionSelect(view){
@@ -903,11 +986,13 @@
 
     // 趨勢圖(每天或每月)— 堆疊柱:input + output + cache_create + cache_read
     const bk = view.buckets;
+    // 排行選了某根長條時,其他長條變暗
+    const barColor = c => ctx => ctx.type === 'data' && claudeRankKey && bk[ctx.dataIndex] && bk[ctx.dataIndex].key !== claudeRankKey ? c + '40' : c;  // 圖例(非 data)維持原色
     const datasets = [
-      { label: 'Input',        data: bk.map(d => d.input),        backgroundColor: '#06b6d4', stack: 't' },
-      { label: 'Output',       data: bk.map(d => d.output),       backgroundColor: '#f97316', stack: 't' },
-      { label: 'Cache create', data: bk.map(d => d.cache_create), backgroundColor: '#eab308', stack: 't' },
-      { label: 'Cache read',   data: bk.map(d => d.cache_read),   backgroundColor: '#84cc16', stack: 't' },
+      { label: 'Input',        data: bk.map(d => d.input),        backgroundColor: barColor('#06b6d4'), stack: 't' },
+      { label: 'Output',       data: bk.map(d => d.output),       backgroundColor: barColor('#f97316'), stack: 't' },
+      { label: 'Cache create', data: bk.map(d => d.cache_create), backgroundColor: barColor('#eab308'), stack: 't' },
+      { label: 'Cache read',   data: bk.map(d => d.cache_read),   backgroundColor: barColor('#84cc16'), stack: 't' },
     ];
     const cfg = {
       type: 'bar',
@@ -917,6 +1002,8 @@
         animation: { duration: 300 },
         interaction: { mode: 'index', intersect: false },
         datasets: { bar: { maxBarThickness: 48 } },
+        onClick: (e, els) => { if (els.length) { const k = bk[els[0].index].key; setClaudeRankKey(claudeRankKey === k ? null : k); } },
+        onHover: (e, els) => { e.native.target.style.cursor = els.length ? 'pointer' : 'default'; },
         plugins: {
           legend: { display: true, position: 'top', align: 'start',
                     labels: { color: '#94a3b8', font:{size:11, family:'JetBrains Mono'}, boxWidth:10, boxHeight:10, padding:8 } },
@@ -936,6 +1023,8 @@
     };
     if (claudeUsageChart) claudeUsageChart.destroy();
     claudeUsageChart = new Chart(document.getElementById('claudeUsageChart').getContext('2d'), cfg);
+    claudeLastView = view;
+    renderClaudeRanking(view);
 
     // Model 表
     const tbody = document.getElementById('claudeUsageModelBody');
@@ -1487,7 +1576,7 @@
     const el=document.getElementById(currentRange==='custom' ? 'btnCustom' : 'btn'+currentRange); if(el) el.classList.add('active');
   }
   function setRange(r){
-    currentRange=r; customFrom=null; customTo=null; claudeUnitPick=null;
+    currentRange=r; customFrom=null; customTo=null; claudeUnitPick=null; claudeRankKey=null;
     showRangeButtons();
     rebuildChart();
     if (currentTab !== 'claude_usage') rebuildPowerChart();
@@ -1496,7 +1585,7 @@
     const f=document.getElementById('dateFrom').value, t=document.getElementById('dateTo').value;
     if(!f||!t){ alert('請選擇起始和結束日期'); return; }
     if(f>t){ alert('起始日期不能大於結束日期'); return; }
-    currentRange='custom'; customFrom=f; customTo=t; claudeUnitPick=null;
+    currentRange='custom'; customFrom=f; customTo=t; claudeUnitPick=null; claudeRankKey=null;
     showRangeButtons();
     rebuildChart();
     if (currentTab !== 'claude_usage') rebuildPowerChart();
