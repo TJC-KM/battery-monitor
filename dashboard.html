@@ -1401,24 +1401,34 @@
   }
 
   // ---------- fetch ----------
+  // 每 10 秒問一次,但電池資料 1 分鐘才更新、app 資料 30 分鐘才更新。
+  // 自己帶上次的 ETag(不靠瀏覽器快取,有的瀏覽器不會自動帶),沒變 server 回 304 不傳資料,這裡也不重畫。
+  let batteryEtag = null, appsEtag = null;
+  const ifNoneMatch = tag => tag ? { headers: { 'If-None-Match': tag } } : {};
   async function fetchData(){
     try {
-      const resp = await fetch(apiUrl('/api/battery'));
+      const resp = await fetch(apiUrl('/api/battery'), ifNoneMatch(batteryEtag));
       if(resp.status===401){ showError('未授權:URL 需要 ?token=...'); return; }
-      if(!resp.ok){ showError('讀取失敗 HTTP '+resp.status); return; }
-      const raw = await resp.json();
-      allData = raw.map(parseRow);
+      if(resp.status!==304 && !resp.ok){ showError('讀取失敗 HTTP '+resp.status); return; }
       clearError();
+      let changed = false;
+      if (resp.status !== 304) {
+        allData = (await resp.json()).map(parseRow);
+        batteryEtag = resp.headers.get('ETag');
+        changed = true;
+      }
 
       // 順便抓 app snapshot 資料(失敗不擋主流程)
       try {
-        const respApps = await fetch(apiUrl('/api/apps'));
+        const respApps = await fetch(apiUrl('/api/apps'), ifNoneMatch(appsEtag));
         if (respApps.ok) {
-          const rawApps = await respApps.json();
-          allAppData = rawApps.map(parseAppRow);
+          allAppData = (await respApps.json()).map(parseAppRow);
+          appsEtag = respApps.headers.get('ETag');
+          changed = true;
         }
       } catch (e) { /* ignore — apps tab 會顯示「無資料」 */ }
 
+      if (!changed) return;
       if(allData.length>0){
         const latest = allData[allData.length-1];
         updateCards(latest);

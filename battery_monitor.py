@@ -21,6 +21,8 @@
 import argparse
 import csv
 import ctypes
+import gzip
+import io
 import json
 import logging
 import os
@@ -1256,8 +1258,16 @@ def append_csv(info: dict):
 # /api/battery: mtime 快取 + 大量資料時 downsample
 # ============================================================
 _cache_lock = threading.Lock()
-_cache_mtime = 0.0
+_cache_header = b""   # 讀到的檔頭;init_csv 改 schema 會整份重寫,檔頭不同就整份重讀
+_cache_offset = 0     # 已經解析到的位置
 _cache_rows: list = []
+
+# 儀表板每 10 秒問一次,但電池 CSV 一分鐘才多一筆、app CSV 30 分鐘才多一批。
+# 回應依 CSV 的 mtime+size 做 ETag:沒變回 304(不傳資料),有變才重算一次並 gzip 起來重複用。
+# ETag 帶上啟動時間,程式更新重啟後瀏覽器不會拿到舊格式的快取。
+_RESP_BOOT_ID = f"{int(time.time()):x}"
+_resp_cache_lock = threading.Lock()
+_resp_cache: dict[str, tuple] = {}  # key -> (etag, body, gzip_body)
 
 def _to_int(v, default=0):
     try:
@@ -1310,16 +1320,28 @@ def _parse_row(row: dict) -> dict:
     }
 
 def read_csv_cached() -> list:
-    global _cache_mtime, _cache_rows
+    """第一次整份讀;之後只解析新 append 的行(整份重讀 16 萬筆要 1.7 秒,每分鐘都會遇到)。"""
+    global _cache_header, _cache_offset, _cache_rows
     with _cache_lock:
-        if not CSV_FILE.exists():
+        try:
+            size = CSV_FILE.stat().st_size
+        except FileNotFoundError:
             return []
-        mtime = CSV_FILE.stat().st_mtime
-        if mtime != _cache_mtime:
-            with open(CSV_FILE, "r", encoding="utf-8") as f:
-                reader = csv.DictReader(f)
-                _cache_rows = [_parse_row(r) for r in reader]
-            _cache_mtime = mtime
+        if size == _cache_offset:
+            return _cache_rows
+        with open(CSV_FILE, "rb") as f:
+            header = f.readline()
+            if header != _cache_header or size < _cache_offset:
+                _cache_header, _cache_offset, _cache_rows = header, len(header), []
+            f.seek(_cache_offset)
+            chunk = f.read()
+        end = chunk.rfind(b"\n") + 1  # 最後一行還沒寫完就留到下次
+        if end:
+            fields = next(csv.reader([_cache_header.decode("utf-8")]))
+            text = io.StringIO(chunk[:end].decode("utf-8"), newline="")
+            new_rows = [_parse_row(r) for r in csv.DictReader(text, fieldnames=fields)]
+            _cache_rows = _cache_rows + new_rows  # 換新 list,不動別人手上那份
+            _cache_offset += end
         return _cache_rows
 
 _DOWNSAMPLE_AVG_KEYS = (
@@ -1402,6 +1424,43 @@ class BatteryHTTPHandler(BaseHTTPRequestHandler):
         self._send(json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                    status, "application/json; charset=utf-8")
 
+    def _send_cached_json(self, key: str, src: Path, build) -> None:
+        try:
+            st = src.stat()
+        except FileNotFoundError:
+            self._send_json([])
+            return
+        etag = f'"{_RESP_BOOT_ID}-{key}-{st.st_mtime_ns:x}-{st.st_size:x}"'
+        with _resp_cache_lock:
+            hit = _resp_cache.get(key)
+            if hit is None or hit[0] != etag:
+                body = json.dumps(build(), ensure_ascii=False).encode("utf-8")
+                hit = _resp_cache[key] = (etag, body, gzip.compress(body, 6))
+        _, body, gz = hit
+        # Cloudflare 轉送時可能把 ETag 改成弱比對 W/"...",比對前拿掉
+        sent = [t.strip().removeprefix("W/") for t in (self.headers.get("If-None-Match") or "").split(",")]
+        if etag in sent:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            return
+        use_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "")
+        payload = gz if use_gzip else body
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("ETag", etag)
+        self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def _check_token(self, params) -> bool:
         token = (params.get("token") or [""])[0]
         return secrets.compare_digest(token, AUTH_TOKEN)
@@ -1429,16 +1488,18 @@ class BatteryHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/battery":
-            rows = read_csv_cached()
-            if len(rows) > DOWNSAMPLE_TARGET:
-                # 最近 RAW_RECENT_KEEP 筆保留原始 1 分鐘解析度（log 表格 + 近期圖用），
-                # 只把更舊的資料抽稀（30 天圖才需要），避免整個被壓成 ~3 分鐘。
-                recent = rows[-RAW_RECENT_KEEP:]
-                older = rows[:-RAW_RECENT_KEEP]
-                if older:
-                    older = downsample(older, max(1, DOWNSAMPLE_TARGET - len(recent)))
-                rows = older + recent
-            self._send_json(rows)
+            def build():
+                rows = read_csv_cached()
+                if len(rows) > DOWNSAMPLE_TARGET:
+                    # 最近 RAW_RECENT_KEEP 筆保留原始 1 分鐘解析度（log 表格 + 近期圖用），
+                    # 只把更舊的資料抽稀（30 天圖才需要），避免整個被壓成 ~3 分鐘。
+                    recent = rows[-RAW_RECENT_KEEP:]
+                    older = rows[:-RAW_RECENT_KEEP]
+                    if older:
+                        older = downsample(older, max(1, DOWNSAMPLE_TARGET - len(recent)))
+                    rows = older + recent
+                return rows
+            self._send_cached_json("battery", CSV_FILE, build)
             return
 
         if path == "/api/current":
@@ -1447,13 +1508,11 @@ class BatteryHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/apps":
-            if not APP_CSV_FILE.exists():
-                self._send_json([])
-                return
-            try:
+            def build():
                 with open(APP_CSV_FILE, "r", encoding="utf-8") as f:
-                    rows = list(csv.DictReader(f))
-                self._send_json(rows)
+                    return list(csv.DictReader(f))
+            try:
+                self._send_cached_json("apps", APP_CSV_FILE, build)
             except Exception as e:
                 self._send(f"app csv read failed: {e}".encode("utf-8"), status=500)
             return
