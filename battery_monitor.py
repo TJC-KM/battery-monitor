@@ -835,15 +835,26 @@ _soc_w_count: int = 0
 
 
 # ============================================================
-# Claude Code token usage parser — on-demand only
-# 同一則回覆在紀錄裡會寫好幾行,接續/分支的 session 也會複製舊對話,
-# 所以全域用 message id 去重,只算第一次出現的那份。
+# Claude Code token usage — on-demand only
+# 同一則回覆在紀錄裡會寫好幾行,接續/分支的 session 也會複製舊對話 → 用 message id 去重,
+# 只算第一次出現的那份。
+# Claude Code 會清掉一段時間沒動的對話紀錄,所以每則算過的回覆都寫進帳本
+# (claude_usage_ledger.csv),統計以帳本為準:原始紀錄被刪,數字不會變少;
+# 接續 session 裡複製的舊對話也不會因為原檔不見而被當成新的、重複計算。
 # ============================================================
+CLAUDE_LEDGER_FILE = SCRIPT_DIR / "claude_usage_ledger.csv"
+CLAUDE_SESSIONS_FILE = SCRIPT_DIR / "claude_sessions.json"   # session 名稱、資料夾(原始紀錄刪掉後還認得)
+_CC_LEDGER_HEADERS = ["id", "timestamp", "session", "model", "input", "output", "cache_create", "cache_read"]
 _CC_TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 _CC_FIELDS = ("calls", "input", "output", "cache_create", "cache_read")
 _cc_lock = threading.Lock()
-_cc_files: dict[str, dict] = {}
-_cc_msg_owner: dict[str, str] = {}
+_cc_files: dict[str, dict] = {}     # 每個對話紀錄檔:讀到哪、標題、資料夾
+_cc_seen: set[str] = set()          # 帳本裡已經有的回覆 id
+_cc_agg: dict[tuple, list] = {}     # (本機日期, session, model) -> [calls, input, output, cache_create, cache_read]
+_cc_span: dict[str, list] = {}      # session -> [第一則時間, 最後一則時間](UTC ISO)
+_cc_meta: dict[str, dict] = {}      # session -> {"title", "cwd"},存在 CLAUDE_SESSIONS_FILE
+_cc_pending: list[list] = []        # 新發現、還沒寫進帳本的回覆
+_cc_ledger_loaded = False
 _cc_result: dict | None = None
 _cc_result_time: float = 0.0
 _cc_loading = False
@@ -870,6 +881,69 @@ def _cc_local_date(ts: str) -> str:
         return ts[:10]
 
 
+def _cc_add(mid: str, ts: str, session: str, model: str, tok: list[int]) -> None:
+    _cc_seen.add(mid)
+    a = _cc_agg.setdefault((_cc_local_date(ts), session, model), [0, 0, 0, 0, 0])
+    a[0] += 1
+    for i in range(4):
+        a[i + 1] += tok[i]
+    if ts:
+        span = _cc_span.setdefault(session, [ts, ts])
+        if ts < span[0]:
+            span[0] = ts
+        if ts > span[1]:
+            span[1] = ts
+
+
+def _cc_load_ledger() -> None:
+    try:
+        _cc_meta.update(json.loads(CLAUDE_SESSIONS_FILE.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        log.exception("claude_sessions.json 讀取失敗,session 名稱會從對話紀錄重新抓")
+    if not CLAUDE_LEDGER_FILE.exists():
+        return
+    with open(CLAUDE_LEDGER_FILE, "rb+") as f:  # 上次寫到一半就停掉:補換行,壞掉的那行讀的時候跳過
+        f.seek(0, os.SEEK_END)
+        if f.tell():
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.write(b"\r\n")
+    with open(CLAUDE_LEDGER_FILE, "r", newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            try:
+                tok = [int(r[k]) for k in _CC_LEDGER_HEADERS[4:]]
+            except (KeyError, TypeError, ValueError):
+                continue  # 壞掉的行;那則回覆會從對話紀錄重新抓到(如果還在)
+            if r["id"] and r["id"] not in _cc_seen:
+                _cc_add(r["id"], r["timestamp"], r["session"], r["model"], tok)
+
+
+def _cc_flush_ledger() -> None:
+    if not _cc_pending:
+        return
+    try:
+        new_file = not CLAUDE_LEDGER_FILE.exists()
+        with open(CLAUDE_LEDGER_FILE, "a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            if new_file:
+                w.writerow(_CC_LEDGER_HEADERS)
+            w.writerows(_cc_pending)
+        _cc_pending.clear()
+    except OSError:
+        log.exception("Claude 用量帳本寫入失敗,下次再試")
+
+
+def _cc_save_meta() -> None:
+    tmp = CLAUDE_SESSIONS_FILE.with_name(CLAUDE_SESSIONS_FILE.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(_cc_meta, ensure_ascii=False, indent=0), encoding="utf-8")
+        os.replace(tmp, CLAUDE_SESSIONS_FILE)
+    except OSError:
+        log.exception("claude_sessions.json 寫入失敗")
+
+
 def _cc_read_new(path: str, st: dict) -> None:
     pos = st["offset"]
     with open(path, "rb") as fh:
@@ -885,28 +959,20 @@ def _cc_read_new(path: str, st: dict) -> None:
                     continue
                 if o.get("type") != "assistant":
                     continue
+                if not st["cwd"] and o.get("cwd") and not o.get("isSidechain"):
+                    st["cwd"] = o["cwd"]
                 m = o.get("message") or {}
                 usage = m.get("usage")
                 if not usage:
                     continue
-                mid = m.get("id") or o.get("requestId")
-                if mid:
-                    if mid in _cc_msg_owner:
-                        continue
-                    _cc_msg_owner[mid] = path
                 tok = _cc_tokens(usage)
-                if not any(tok):
-                    continue
                 ts = o.get("timestamp") or ""
-                a = st["agg"].setdefault((_cc_local_date(ts), m.get("model") or "unknown"), [0, 0, 0, 0, 0])
-                a[0] += 1
-                for i in range(4):
-                    a[i + 1] += tok[i]
-                if ts:
-                    st["first"] = min(st["first"] or ts, ts)
-                    st["last"] = max(st["last"], ts)
-                if not st["cwd"] and o.get("cwd") and not o.get("isSidechain"):
-                    st["cwd"] = o["cwd"]
+                mid = m.get("id") or o.get("requestId") or f"{st['session']}|{ts}|{tok}"
+                if mid in _cc_seen or not any(tok):
+                    continue
+                model = m.get("model") or "unknown"
+                _cc_add(mid, ts, st["session"], model, tok)
+                _cc_pending.append([mid, ts, st["session"], model, *tok])
             elif not st["first_prompt"] and b'"type":"user"' in line:
                 try:
                     o = json.loads(line)
@@ -951,15 +1017,12 @@ def _cc_desktop_titles() -> dict[str, str]:
 
 
 def get_claude_token_usage() -> dict:
-    """從 Claude Code 對話紀錄統計 token 用量:每日、每個 model、每個 session。
+    """Claude Code 用量明細:每個 (本機日期, session, model) 一列,儀表板自己依日期範圍 / session 加總。
 
-    HTTP server 是單執行緒,第一次全量解析要 10~20 秒,所以丟背景跑、先回 loading;
-    之後只讀新增的部分(< 1 秒),直接在請求裡做。
+    HTTP server 是單執行緒,第一次要把帳本和所有對話紀錄讀過一遍(10~20 秒),所以丟背景跑、
+    先回 loading;之後只讀新增的部分(< 1 秒),直接在請求裡做。
     """
     global _cc_loading
-    if not CLAUDE_PROJECTS_ROOT.is_dir():
-        return {"per_day": [], "per_model": {}, "totals": {}, "sessions": [],
-                "files_found": 0, "note": f"找不到 {CLAUDE_PROJECTS_ROOT}"}
     if _cc_result is None:
         with _cc_loading_lock:
             if not _cc_loading:
@@ -972,7 +1035,7 @@ def get_claude_token_usage() -> dict:
 
 
 def _cc_refresh() -> None:
-    global _cc_result, _cc_result_time, _cc_loading
+    global _cc_result_time, _cc_loading
     with _cc_lock:
         try:
             _cc_refresh_locked()
@@ -984,10 +1047,14 @@ def _cc_refresh() -> None:
 
 
 def _cc_refresh_locked() -> None:
-    global _cc_result, _cc_result_time
+    global _cc_result, _cc_result_time, _cc_ledger_loaded
     now = time.time()
     t0 = time.perf_counter()
-    # 舊檔先讀:被複製的舊對話會算在原本的 session,不會算到接續出來的新檔
+    if not _cc_ledger_loaded:
+        _cc_load_ledger()
+        _cc_ledger_loaded = True
+
+    # 舊檔先讀:還沒進帳本的回覆,如果也被複製到接續的新檔,會算在原本的 session
     stats = []
     for p in CLAUDE_PROJECTS_ROOT.rglob("*.jsonl"):
         try:
@@ -996,108 +1063,94 @@ def _cc_refresh_locked() -> None:
             continue  # 列出來之後剛好被刪掉
     stats.sort(key=lambda x: x[1].st_mtime)
     found_set = {str(p) for p, _ in stats}
-    stale = {p for p in _cc_files if p not in found_set}
-    for p, ps in stats:
-        if str(p) in _cc_files and ps.st_size < _cc_files[str(p)]["offset"]:
-            stale.add(str(p))  # 檔案被改寫過,整個重讀
-    if stale:
-        for mid in [k for k, v in _cc_msg_owner.items() if v in stale]:
-            del _cc_msg_owner[mid]
-        for sp in stale:
-            _cc_files.pop(sp, None)
+    for gone in [p for p in _cc_files if p not in found_set]:
+        del _cc_files[gone]  # 原始紀錄被刪:用量已在帳本裡,只是不再讀它
     for p, ps in stats:
         sp = str(p)
-        size = ps.st_size
         st = _cc_files.get(sp)
-        if st is None:
-            st = _cc_files[sp] = {"offset": 0, "session": _cc_session_of(p), "agg": {},
-                                  "custom_title": "", "ai_title": "", "first_prompt": "",
-                                  "cwd": "", "first": "", "last": ""}
-        if size > st["offset"]:
+        if st is None or ps.st_size < st["offset"]:  # 新檔,或被改寫過 → 從頭讀(帳本裡有的會跳過)
+            st = _cc_files[sp] = {"offset": 0, "session": _cc_session_of(p), "custom_title": "",
+                                  "ai_title": "", "first_prompt": "", "cwd": ""}
+        if ps.st_size > st["offset"]:
             try:
                 _cc_read_new(sp, st)
             except OSError:
                 log.exception(f"Claude transcript read failed: {sp}")
+    new_replies = len(_cc_pending)
+    _cc_flush_ledger()
 
+    # 還在的 session 更新名稱、資料夾(主檔優先,子代理的檔只補空的欄位)
     desktop_titles = _cc_desktop_titles()
-    zero = lambda: dict.fromkeys(_CC_FIELDS, 0)
-    per_day: dict[str, dict] = {}
-    per_model: dict[str, dict] = {}
-    totals = zero()
-    sessions: dict[str, dict] = {}
+    live: dict[str, dict] = {}
     for sp, st in _cc_files.items():
-        if not st["agg"]:
-            continue
-        s = sessions.setdefault(st["session"], {
-            **zero(), "id": st["session"], "custom_title": "", "ai_title": "", "first_prompt": "",
-            "cwd": "", "first": "", "last": "", "_agg": {}})
+        s = live.setdefault(st["session"], {"custom_title": "", "ai_title": "", "first_prompt": "", "cwd": ""})
         is_main = Path(sp).stem == st["session"]
-        for k in ("custom_title", "ai_title", "first_prompt", "cwd"):
+        for k in s:
             if st[k] and (is_main or not s[k]):
                 s[k] = st[k]
-        s["first"] = min(filter(None, [s["first"], st["first"]]), default="")
-        s["last"] = max(s["last"], st["last"])
-        for key, a in st["agg"].items():
-            date, model = key
-            for bucket in (per_day.setdefault(date, zero()), per_model.setdefault(model, zero()), totals, s):
-                for i, k in enumerate(_CC_FIELDS):
-                    bucket[k] += a[i]
-            sa = s["_agg"].setdefault(key, [0, 0, 0, 0, 0])
-            for i in range(5):
-                sa[i] += a[i]
+    meta_changed = False
+    for sid, s in live.items():
+        title = desktop_titles.get(sid) or s["custom_title"] or s["ai_title"] or s["first_prompt"]
+        new = {"title": title or _cc_meta.get(sid, {}).get("title", ""),
+               "cwd": s["cwd"] or _cc_meta.get(sid, {}).get("cwd", "")}
+        if sid in _cc_span and _cc_meta.get(sid) != new:
+            _cc_meta[sid] = new
+            meta_changed = True
+    if meta_changed:
+        _cc_save_meta()
 
-    # 在暫存資料夾跑的是排程腳本叫起來的 claude -p,合併成一列
+    # 組回應:在暫存資料夾跑的是排程腳本叫起來的 claude -p,合併成一列「背景自動執行」
     temp_dir = os.path.normcase(os.environ.get("TEMP") or str(Path.home() / "AppData" / "Local" / "Temp"))
-    out_sessions = []
-    auto = None
-    for s in sessions.values():
-        s["title"] = (desktop_titles.get(s["id"]) or s["custom_title"] or s["ai_title"]
-                      or s["first_prompt"] or "(未命名)")
-        for k in ("custom_title", "ai_title", "first_prompt"):
-            del s[k]
-        if s["cwd"] and os.path.normcase(s["cwd"]).startswith(temp_dir):
-            if auto is None:
-                auto = {**zero(), "id": "auto", "cwd": s["cwd"], "first": s["first"],
-                        "last": s["last"], "runs": 0, "_agg": {}}
-            for k in _CC_FIELDS:
-                auto[k] += s[k]
-            for key, a in s["_agg"].items():
-                aa = auto["_agg"].setdefault(key, [0, 0, 0, 0, 0])
-                for i in range(5):
-                    aa[i] += a[i]
-            auto["runs"] += 1
-            auto["first"] = min(filter(None, [auto["first"], s["first"]]), default="")
-            auto["last"] = max(auto["last"], s["last"])
-            continue
-        out_sessions.append(s)
-    if auto:
-        auto["title"] = f"背景自動執行({auto.pop('runs')} 次)"
-        out_sessions.append(auto)
-    # 儀表板選單 session 時用的明細;陣列順序同 _CC_FIELDS,比 dict 省一半以上的大小
+    zero = lambda: dict.fromkeys(_CC_FIELDS, 0)
+    sessions: dict[str, dict] = {}
+    rows_acc: dict[tuple, list] = {}
+    auto_runs: set[str] = set()
+    for (date, sid, model), a in _cc_agg.items():
+        meta = _cc_meta.get(sid, {})
+        cwd = meta.get("cwd", "")
+        oid = "auto" if cwd and os.path.normcase(cwd).startswith(temp_dir) else sid
+        if oid == "auto":
+            auto_runs.add(sid)
+        s = sessions.get(oid)
+        if s is None:
+            s = sessions[oid] = {**zero(), "id": oid, "title": meta.get("title") or "(未命名)", "cwd": cwd,
+                                 "first": "", "last": "", "archived": True, "_mo": {}}
+        span = _cc_span.get(sid)
+        if span:
+            s["first"] = min(filter(None, [s["first"], span[0]]))
+            s["last"] = max(s["last"], span[1])
+        if sid in live:
+            s["archived"] = False
+        for i, k in enumerate(_CC_FIELDS):
+            s[k] += a[i]
+        s["_mo"][model] = s["_mo"].get(model, 0) + a[2]
+        r = rows_acc.setdefault((date, oid, model), [0, 0, 0, 0, 0])
+        for i in range(5):
+            r[i] += a[i]
+    if "auto" in sessions:
+        sessions["auto"]["title"] = f"背景自動執行({len(auto_runs)} 次)"
+        sessions["auto"]["archived"] = False
+    out_sessions = sorted(sessions.values(), key=lambda r: r["last"], reverse=True)
     for s in out_sessions:
-        days: dict[str, list] = {}
-        models: dict[str, list] = {}
-        for (date, model), a in s.pop("_agg").items():
-            for bucket in (days.setdefault(date, [0] * 5), models.setdefault(model, [0] * 5)):
-                for i in range(5):
-                    bucket[i] += a[i]
-        s["days"] = sorted([d, *v] for d, v in days.items())
-        s["models"] = models
-        s["model"] = max(models, key=lambda m: models[m][2]) if models else ""  # 輸出最多的 model
-    out_sessions.sort(key=lambda r: r["last"], reverse=True)
+        mo = s.pop("_mo")
+        s["model"] = max(mo, key=mo.get) if mo else ""  # 輸出最多的 model
+    s_idx = {s["id"]: i for i, s in enumerate(out_sessions)}
+    models = sorted({m for _, _, m in rows_acc})
+    m_idx = {m: i for i, m in enumerate(models)}
 
-    elapsed_ms = round((time.perf_counter() - t0) * 1000)
     _cc_result = {
-        "per_day": sorted([dict(date=k, **v) for k, v in per_day.items()], key=lambda r: r["date"]),
-        "per_model": per_model,
-        "totals": totals,
         "sessions": out_sessions,
+        "models": models,
+        # 每列 [本機日期, session 索引, model 索引, calls, input, output, cache_create, cache_read]
+        "rows": sorted([d, s_idx[oid], m_idx[m], *a] for (d, oid, m), a in rows_acc.items()),
         "files_found": len(stats),
+        "ledger_replies": len(_cc_seen),
     }
     _cc_result_time = now
-    if elapsed_ms > 1000:
+    elapsed_ms = round((time.perf_counter() - t0) * 1000)
+    if elapsed_ms > 1000 or new_replies > 1000:
         log.info(f"📊 Claude usage: {len(stats)} transcripts, {len(out_sessions)} sessions, "
-                 f"{totals['calls']} replies, parsed in {elapsed_ms} ms")
+                 f"ledger {len(_cc_seen)} replies (+{new_replies}), {elapsed_ms} ms")
 
 
 # Auto-calibrating boost-clock max: tracks highest observed CPU clock for freq weighting.
@@ -1273,7 +1326,7 @@ _backup_warned_date = None
 
 
 def maybe_backup_data() -> None:
-    """每天第一次採樣時把 CSV 複製到 Google Drive。
+    """每天第一次採樣時把採樣資料和 Claude 用量帳本複製到 Google Drive。
 
     在採樣 loop 裡跑,跟寫 CSV 同一條執行緒,不會複製到寫一半的檔案。
     G: 還沒掛上(剛開機、Google Drive 沒開)就下一分鐘再試,當天只記一次 log。
@@ -1291,7 +1344,7 @@ def maybe_backup_data() -> None:
         if marker.exists() and datetime.fromtimestamp(marker.stat().st_mtime).date() == today:
             _backup_done_date = today
             return
-        for src in (CSV_FILE, APP_CSV_FILE):
+        for src in (CSV_FILE, APP_CSV_FILE, CLAUDE_LEDGER_FILE, CLAUDE_SESSIONS_FILE):
             if src.exists():
                 tmp = DATA_BACKUP_DIR / (src.name + ".tmp")
                 shutil.copyfile(src, tmp)  # 先寫暫存檔再換名,雲端不會同步到複製一半的檔案

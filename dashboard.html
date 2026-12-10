@@ -245,6 +245,7 @@
     <button onclick="setRange('3d')" id="btn3d">3天</button>
     <button onclick="setRange('7d')" id="btn7d">7天</button>
     <button onclick="setRange('30d')" id="btn30d">30天</button>
+    <button onclick="setRange('all')" id="btnall" style="display:none">全部</button>
     <span class="range-sep">|</span>
     <input type="date" id="dateFrom" title="起始" />
     <span class="range-sep">~</span>
@@ -310,13 +311,17 @@
     </div>
     <div id="claudeUsageArea" style="display:none;">
       <div style="font-size:.72rem; color:var(--text-dim); margin-bottom:8px;">
-        從 Claude Code 對話紀錄（.claude\projects）解析 · 每則回覆的 token 用量，同一則回覆只算一次 · 日期依本機時區
+        從 Claude Code 對話紀錄解析，每則回覆只算一次並記進帳本（Claude Code 之後清掉舊紀錄，數字也不會少）· 期間用上方的範圍按鈕 · 日期依本機時區
       </div>
       <div class="compare-toggle" style="margin-bottom:10px; flex-wrap:wrap;">
         <span class="label">Session</span>
         <select id="claudeSessionSelect" class="cc-session-select" onchange="setClaudeSessionFilter(this.value)"></select>
         <button id="claudeSessionClear" onclick="setClaudeSessionFilter('')" style="display:none;">✕ 看全部</button>
         <span id="claudeSessionInfo" style="color:var(--text-dim);"></span>
+        <span style="flex:1;"></span>
+        <span class="label">單位</span>
+        <button id="ccUnit_day" class="active" onclick="setClaudeUnit('day')">日</button>
+        <button id="ccUnit_month" onclick="setClaudeUnit('month')">月</button>
       </div>
       <div style="display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-bottom:14px;" id="claudeUsageSummary"></div>
       <div class="chart-canvas-box" style="height:280px;"><canvas id="claudeUsageChart"></canvas></div>
@@ -474,6 +479,10 @@
       const d=new Date(); d.setHours(0,0,0,0); d.setDate(d.getDate()-1);
       const e=new Date(d); e.setHours(23,59,59,999);
       return { min: d.getTime(), max: e.getTime() };
+    }
+    if(currentRange==='all'){  // 只有 Claude 用量分頁有這個按鈕
+      const e=new Date(); e.setHours(23,59,59,999);
+      return { min: 0, max: e.getTime() };
     }
     const days={'1d':1,'3d':3,'7d':7,'30d':30}[currentRange]||1;
     const s=new Date(); s.setHours(0,0,0,0); s.setDate(s.getDate()-(days-1));
@@ -744,28 +753,61 @@
     return n.toString();
   }
 
-  // ---------- 依 session 篩選 ----------
+  // ---------- Claude 用量:依日期範圍 + session 篩選,日 / 月切換 ----------
+  // 後端給一張明細表 rows:[本機日期, session 索引, model 索引, calls, input, output, cache_create, cache_read],
+  // 這裡依目前條件加總。期間用上方的範圍按鈕(「全部」只在這個分頁出現)。
   let claudeSessionFilter = '';   // '' = 全部
   let claudeSessionOptionsKey = '';
+  let claudeUnit = 'day';         // 'day' | 'month'
   const CC_FIELDS = ['calls','input','output','cache_create','cache_read'];
-  const ccRow = arr => Object.fromEntries(CC_FIELDS.map((k, i) => [k, arr[i]]));
+  const ccZero = () => ({ calls:0, input:0, output:0, cache_create:0, cache_read:0 });
+  const ccAdd = (b, r) => { CC_FIELDS.forEach((k, i) => { b[k] += r[3 + i]; }); return b; };
+  const ccTotal = s => s.input + s.output + s.cache_create + s.cache_read;
+  const ccFolder = cwd => (cwd || '').split(/[\\/]/).filter(Boolean).pop() || '';
+  const ccDate = iso => {  // 本機日期(紀錄裡是 UTC)
+    if (!iso) return '?';
+    const t = new Date(iso), p = n => String(n).padStart(2, '0');
+    return `${t.getFullYear()}/${p(t.getMonth()+1)}/${p(t.getDate())}`;
+  };
 
-  // 回傳目前要畫的資料:全部,或選到的那個 session(後端給的是精簡陣列,這裡轉回跟全部一樣的格式)
   function claudeView(){
-    const s = claudeSessionFilter && (allClaudeUsage.sessions || []).find(x => x.id === claudeSessionFilter);
-    if (!s) return { session: null, totals: allClaudeUsage.totals || {}, per_day: allClaudeUsage.per_day || [], per_model: allClaudeUsage.per_model || {} };
-    return {
-      session: s,
-      totals: s,
-      per_day: (s.days || []).map(([date, ...v]) => ({ date, ...ccRow(v) })),
-      per_model: Object.fromEntries(Object.entries(s.models || {}).map(([m, v]) => [m, ccRow(v)])),
-    };
+    const u = allClaudeUsage, sessions = u.sessions || [], models = u.models || [];
+    const {min, max} = getRangeBounds();
+    const sel = claudeSessionFilter ? sessions.findIndex(s => s.id === claudeSessionFilter) : -1;
+    if (sel < 0) claudeSessionFilter = '';   // 選的 session 不見了就回到全部
+    const totals = ccZero(), buckets = {}, perModel = {}, perSession = {}, days = new Set();
+    for (const r of (u.rows || [])) {
+      const t = new Date(r[0] + 'T00:00:00').getTime();
+      if (t < min || t > max) continue;
+      // session 表只受期間影響,不受 session 篩選影響
+      const ps = perSession[r[1]] ||= { ...ccZero(), mo: {} };
+      ccAdd(ps, r);
+      ps.mo[r[2]] = (ps.mo[r[2]] || 0) + r[5];
+      if (sel >= 0 && r[1] !== sel) continue;
+      ccAdd(totals, r);
+      ccAdd(buckets[claudeUnit === 'month' ? r[0].slice(0, 7) : r[0]] ||= ccZero(), r);
+      ccAdd(perModel[models[r[2]]] ||= ccZero(), r);
+      days.add(r[0]);
+    }
+    const sessionRows = Object.entries(perSession).map(([i, v]) => {
+      const top = Object.keys(v.mo).reduce((a, b) => v.mo[a] >= v.mo[b] ? a : b);  // 這段期間輸出最多的 model
+      return { ...sessions[i], ...v, model: models[top] };
+    });
+    return { session: sel >= 0 ? sessions[sel] : null, totals, days: days.size,
+             buckets: Object.keys(buckets).sort().map(k => ({ label: k, ...buckets[k] })),
+             perModel, sessionRows };
   }
 
   function setClaudeSessionFilter(id){
     claudeSessionFilter = id || '';
     updateClaudeUsageView();
     if (id) document.getElementById('claudeUsageArea').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function setClaudeUnit(u){
+    claudeUnit = u;
+    ['day','month'].forEach(k => document.getElementById('ccUnit_' + k).classList.toggle('active', k === u));
+    updateClaudeUsageView();
   }
 
   function renderClaudeSessionSelect(view){
@@ -776,37 +818,36 @@
     if (key !== claudeSessionOptionsKey) {
       claudeSessionOptionsKey = key;
       sel.innerHTML = `<option value="">全部 session（${sessions.length} 個）</option>` + sessions.map(s => {
-        const folder = (s.cwd || '').split(/[\\/]/).filter(Boolean).pop() || '';
+        const folder = ccFolder(s.cwd);
         return `<option value="${escHtml(s.id)}">${escHtml(s.title)}${folder ? '　· ' + escHtml(folder) : ''}</option>`;
       }).join('');
     }
-    if (claudeSessionFilter && !view.session) claudeSessionFilter = '';  // 選的 session 不見了就回到全部
     sel.value = claudeSessionFilter;
     sel.classList.toggle('filtered', !!view.session);
     document.getElementById('claudeSessionClear').style.display = view.session ? '' : 'none';
-    const d = iso => {  // 本機日期(紀錄裡是 UTC)
-      if (!iso) return '?';
-      const t = new Date(iso), p = n => String(n).padStart(2, '0');
-      return `${t.getFullYear()}/${p(t.getMonth()+1)}/${p(t.getDate())}`;
-    };
     const s = view.session;
-    document.getElementById('claudeSessionInfo').textContent =
-      s ? `${d(s.first)} ～ ${d(s.last)} · ${(s.model||'').replace(/^claude-/, '')}` : '';
+    document.getElementById('claudeSessionInfo').textContent = s
+      ? `${ccDate(s.first)} ～ ${ccDate(s.last)} · ${(s.model||'').replace(/^claude-/, '')}${s.archived ? ' · 原始紀錄已被清除，數字來自帳本' : ''}`
+      : '';
   }
 
   function updateClaudeUsageView(){
-    if (!allClaudeUsage) return;
+    if (!allClaudeUsage || !allClaudeUsage.rows) return;
     const view = claudeView();
     renderClaudeSessionSelect(view);
+    if (currentTab === 'claude_usage') {
+      document.getElementById('chartLegend').innerHTML =
+        `<span style="color:var(--text-dim)">堆疊柱 = 每${claudeUnit === 'month' ? '月' : '天'} token 量 · 期間用上方的範圍按鈕</span>`;
+    }
     const tot = view.totals;
     const sumEl = document.getElementById('claudeUsageSummary');
     // 「實際算錢的」= input + output + cache_create;cache_read 比較便宜分開放
-    const billable = (tot.input||0) + (tot.output||0) + (tot.cache_create||0);
+    const billable = tot.input + tot.output + tot.cache_create;
     const cards = [
-      { label: '回覆數', value: (tot.calls||0).toLocaleString(), sub: view.session ? view.per_day.length + ' 天有使用' : (allClaudeUsage.sessions||[]).length + ' 個 session', color: 'var(--blue)' },
+      { label: '回覆數', value: tot.calls.toLocaleString(), sub: view.session ? view.days + ' 天有使用' : view.sessionRows.length + ' 個 session', color: 'var(--blue)' },
       { label: '實算 tokens', value: fmtTokens(billable), sub: 'input + output + cache 建', color: 'var(--orange)' },
-      { label: 'Cache read', value: fmtTokens(tot.cache_read||0), sub: '吃便宜的快取次數', color: 'var(--green)' },
-      { label: '全部加總', value: fmtTokens(billable + (tot.cache_read||0)), sub: 'including cache reads', color: 'var(--purple)' },
+      { label: 'Cache read', value: fmtTokens(tot.cache_read), sub: '吃便宜的快取次數', color: 'var(--green)' },
+      { label: '全部加總', value: fmtTokens(billable + tot.cache_read), sub: 'including cache reads', color: 'var(--purple)' },
     ];
     sumEl.innerHTML = cards.map(c => `
       <div style="background:var(--bg-card); border:1px solid var(--border); border-radius:10px; padding:12px 14px;">
@@ -816,18 +857,17 @@
       </div>
     `).join('');
 
-    // 每日趨勢圖 — 堆疊柱:input + output + cache_create + cache_read
-    const days = view.per_day;
-    const labels = days.map(d => d.date);
+    // 趨勢圖(每天或每月)— 堆疊柱:input + output + cache_create + cache_read
+    const bk = view.buckets;
     const datasets = [
-      { label: 'Input',        data: days.map(d => d.input),        backgroundColor: '#06b6d4', stack: 't' },
-      { label: 'Output',       data: days.map(d => d.output),       backgroundColor: '#f97316', stack: 't' },
-      { label: 'Cache create', data: days.map(d => d.cache_create), backgroundColor: '#eab308', stack: 't' },
-      { label: 'Cache read',   data: days.map(d => d.cache_read),   backgroundColor: '#84cc16', stack: 't' },
+      { label: 'Input',        data: bk.map(d => d.input),        backgroundColor: '#06b6d4', stack: 't' },
+      { label: 'Output',       data: bk.map(d => d.output),       backgroundColor: '#f97316', stack: 't' },
+      { label: 'Cache create', data: bk.map(d => d.cache_create), backgroundColor: '#eab308', stack: 't' },
+      { label: 'Cache read',   data: bk.map(d => d.cache_read),   backgroundColor: '#84cc16', stack: 't' },
     ];
     const cfg = {
       type: 'bar',
-      data: { labels, datasets },
+      data: { labels: bk.map(d => d.label), datasets },
       options: {
         responsive: true, maintainAspectRatio: false,
         animation: { duration: 300 },
@@ -853,24 +893,21 @@
 
     // Model 表
     const tbody = document.getElementById('claudeUsageModelBody');
-    const models = Object.entries(view.per_model).sort((a,b) => b[1].calls - a[1].calls);
-    tbody.innerHTML = models.map(([name, m]) => {
-      const sum = m.input + m.output + m.cache_create + m.cache_read;
-      return `<tr>
-        <td style="color:var(--text-primary); font-weight:600">${name}</td>
+    const models = Object.entries(view.perModel).sort((a,b) => b[1].calls - a[1].calls);
+    tbody.innerHTML = models.map(([name, m]) => `<tr>
+        <td style="color:var(--text-primary); font-weight:600">${escHtml(name)}</td>
         <td style="color:var(--blue)">${m.calls.toLocaleString()}</td>
         <td style="color:var(--cyan)">${fmtTokens(m.input)}</td>
         <td style="color:var(--orange)">${fmtTokens(m.output)}</td>
         <td style="color:var(--yellow)">${fmtTokens(m.cache_create)}</td>
         <td style="color:var(--lime)">${fmtTokens(m.cache_read)}</td>
-        <td style="color:var(--purple); font-weight:700">${fmtTokens(sum)}</td>
-      </tr>`;
-    }).join('');
+        <td style="color:var(--purple); font-weight:700">${fmtTokens(ccTotal(m))}</td>
+      </tr>`).join('');
 
-    renderClaudeSessions();
+    renderClaudeSessions(view);
   }
 
-  // ---------- 每個 session 的用量表 ----------
+  // ---------- 每個 session 的用量表(依目前期間) ----------
   let claudeSessionSort = 'last';
   function setClaudeSessionSort(m){
     claudeSessionSort = m;
@@ -882,33 +919,31 @@
     return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   }
 
-  function renderClaudeSessions(){
+  function renderClaudeSessions(view){
     const tbody = document.getElementById('claudeUsageSessionBody');
-    if (!tbody || !allClaudeUsage) return;
-    const total = s => s.input + s.output + s.cache_create + s.cache_read;
-    const rows = (allClaudeUsage.sessions || []).slice();
-    if (claudeSessionSort === 'total') rows.sort((a,b) => total(b) - total(a));
-    document.getElementById('claudeSessionHeading').textContent = `💬 每個 Session 用量（${rows.length} 個）`;
+    if (!tbody || !allClaudeUsage || !allClaudeUsage.rows) return;
+    const rows = (view || claudeView()).sessionRows;
+    rows.sort(claudeSessionSort === 'total' ? (a,b) => ccTotal(b) - ccTotal(a) : (a,b) => (b.last > a.last) - (b.last < a.last));
+    document.getElementById('claudeSessionHeading').textContent = `💬 每個 Session 用量（這段期間 ${rows.length} 個）`;
     const fmtTime = iso => {
       if (!iso) return '';
       const d = new Date(iso), p = n => String(n).padStart(2,'0');
       return `${d.getFullYear()}/${p(d.getMonth()+1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
     };
     tbody.innerHTML = rows.map(s => {
-      const folder = (s.cwd || '').split(/[\\/]/).filter(Boolean).pop() || '';
       const sel = s.id === claudeSessionFilter;
       return `<tr class="${sel ? 'selected' : ''}" data-id="${escHtml(s.id)}" onclick="setClaudeSessionFilter(this.dataset.id === claudeSessionFilter ? '' : this.dataset.id)">
         <td style="color:var(--text-secondary); white-space:nowrap">${fmtTime(s.last)}</td>
         <td style="max-width:320px">
           <div style="color:var(--text-primary); font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${escHtml(s.title)}</div>
-          <div style="color:var(--text-dim); font-size:.68rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${escHtml(folder)}</div>
+          <div style="color:var(--text-dim); font-size:.68rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${escHtml(ccFolder(s.cwd))}${s.archived ? ' · 原始紀錄已清除' : ''}</div>
         </td>
         <td style="color:var(--text-secondary); white-space:nowrap">${escHtml((s.model||'').replace(/^claude-/, ''))}</td>
         <td style="color:var(--blue)">${s.calls.toLocaleString()}</td>
         <td style="color:var(--orange)">${fmtTokens(s.output)}</td>
         <td style="color:var(--yellow)">${fmtTokens(s.cache_create)}</td>
         <td style="color:var(--lime)">${fmtTokens(s.cache_read)}</td>
-        <td style="color:var(--purple); font-weight:700">${fmtTokens(total(s))}</td>
+        <td style="color:var(--purple); font-weight:700">${fmtTokens(ccTotal(s))}</td>
       </tr>`;
     }).join('');
   }
@@ -1168,7 +1203,7 @@
       heatArea.style.display = 'none';
       appsArea.style.display = 'none';
       claudeUsageArea.style.display = '';
-      legendEl.innerHTML = '<span style="color:var(--text-dim)">堆疊柱 = 每天 token 量 · input/output/cache 建/cache 讀 分色</span>';
+      legendEl.innerHTML = '<span style="color:var(--text-dim)">堆疊柱 = token 量 · 期間用上方的範圍按鈕</span>';
       fetchClaudeUsage().then(updateClaudeUsageView);
       rebuildClaudeStrip();
       return;
@@ -1321,6 +1356,8 @@
     currentTab = t;
     document.querySelectorAll('.chart-tabs button').forEach(b=>b.classList.remove('active'));
     document.getElementById('tab'+t).classList.add('active');
+    document.getElementById('btnall').style.display = t === 'claude_usage' ? '' : 'none';
+    if (t !== 'claude_usage' && currentRange === 'all') { setRange('1d'); return; }  // 「全部」只給 Claude 用量用(setRange 會重畫)
     rebuildChart();
   }
 

@@ -9,5 +9,8 @@ tunnel_url.txt
 start_all.log
 battery_log.csv
 app_log.csv
+claude_usage_ledger.csv
+claude_sessions.json
+claude_sessions.json.tmp
 __pycache__/
 *.pyc
