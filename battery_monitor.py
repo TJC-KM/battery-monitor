@@ -89,54 +89,11 @@ DISK_IO_FULL_INTENSITY_MB_PER_SEC = 50.0   # SSD 50 MB/s 合計 ≈ 功率峰值
 NET_IO_FULL_INTENSITY_MB_PER_SEC = 10.0    # WiFi 6 10 MB/s 合計 ≈ 無線電飽和
 LHM_URL = "http://localhost:8085/data.json"
 LHM_TIMEOUT = 2.0
-# Claude Desktop 把每次 API call 的 token usage 寫在這裡的 audit.jsonl 裡。
-# 只在 /api/claude-usage 被打時讀,不在採樣 loop 裡碰,所以零常駐負擔。
+# Claude Code 每則回覆的 token 用量寫在 ~/.claude/projects/**/*.jsonl(一個檔一個 session)。
+# 只在 /api/claude-usage 被打時讀,不在採樣 loop 裡碰;每個檔記住讀到哪,之後只讀新增的部分。
+CLAUDE_PROJECTS_ROOT = Path.home() / ".claude" / "projects"
+CLAUDE_DESKTOP_DATA = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "Claude-Data"
 CLAUDE_USAGE_CACHE_TTL_SEC = 60.0
-
-
-def _find_claude_audit_root():
-    """找 Claude Desktop 的 local-agent-mode-sessions 路徑。
-
-    回傳 (resolved_path | None, debug_info_dict)。多種方式試,並用 os.scandir 而非
-    Path.exists() 來繞過某些上下文裡 GetFileAttributes 看不到 AppContainer 標記
-    目錄的問題。
-    """
-    debug = {"env_appdata": os.environ.get("APPDATA"),
-             "env_userprofile": os.environ.get("USERPROFILE"),
-             "path_home": str(Path.home()),
-             "tries": []}
-
-    candidates = []
-    if debug["env_appdata"]:
-        candidates.append(Path(debug["env_appdata"]) / "Claude" / "local-agent-mode-sessions")
-    if debug["env_userprofile"]:
-        candidates.append(Path(debug["env_userprofile"]) / "AppData" / "Roaming" / "Claude" / "local-agent-mode-sessions")
-    candidates.append(Path.home() / "AppData" / "Roaming" / "Claude" / "local-agent-mode-sessions")
-
-    for p in candidates:
-        try_info = {"path": str(p)}
-        try:
-            try_info["exists"] = p.exists()
-        except Exception as e:
-            try_info["exists_err"] = repr(e)
-        # 用 scandir 看「parent 列得出 Claude 嗎」+「能不能 stat 它」
-        try:
-            parent = p.parent  # ...Claude
-            try_info["parent_in_roaming"] = "Claude" in os.listdir(str(parent.parent))
-        except Exception as e:
-            try_info["listdir_err"] = repr(e)
-        try:
-            st = os.stat(str(p))
-            try_info["stat_ok"] = True
-        except Exception as e:
-            try_info["stat_err"] = repr(e)
-        debug["tries"].append(try_info)
-        if try_info.get("exists") or try_info.get("stat_ok"):
-            log.info(f"Claude audit root found: {p}")
-            return p, debug
-
-    log.warning(f"Claude audit root not found. debug: {debug}")
-    return None, debug
 # LHM self-healing 參數 — 連續 3 筆讀不到就 kick 排程任務重啟,5 分鐘 cooldown 防止連鎖重啟
 LHM_FAIL_THRESHOLD = 3
 LHM_REVIVE_COOLDOWN_SEC = 300
@@ -873,105 +830,253 @@ _soc_w_count: int = 0
 
 
 # ============================================================
-# Claude Desktop token usage parser — on-demand only,零常駐負擔
-# 只在 /api/claude-usage 端點被呼叫時跑;mtime + TTL cache 雙重保險
+# Claude Code token usage parser — on-demand only
+# 同一則回覆在紀錄裡會寫好幾行,接續/分支的 session 也會複製舊對話,
+# 所以全域用 message id 去重,只算第一次出現的那份。
 # ============================================================
-_claude_usage_cache: dict | None = None
-_claude_usage_cache_sig: tuple = ()
-_claude_usage_cache_time: float = 0.0
+_CC_TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+_CC_FIELDS = ("calls", "input", "output", "cache_create", "cache_read")
+_cc_lock = threading.Lock()
+_cc_files: dict[str, dict] = {}
+_cc_msg_owner: dict[str, str] = {}
+_cc_result: dict | None = None
+_cc_result_time: float = 0.0
+_cc_loading = False
+_cc_loading_lock = threading.Lock()  # 只保護 _cc_loading;不能用 _cc_lock,背景解析時會整個卡住
+
+
+def _cc_session_of(path: Path) -> str:
+    rel = path.relative_to(CLAUDE_PROJECTS_ROOT).parts
+    if len(rel) >= 4 and rel[-2] == "subagents":
+        return rel[-3]
+    return path.stem
+
+
+def _cc_tokens(usage: dict) -> list[int]:
+    # 有些回覆外層欄位全是 0,實際用量只在 iterations 裡
+    src = usage.get("iterations") or [usage]
+    return [sum(int(x.get(k) or 0) for x in src) for k in _CC_TOKEN_KEYS]
+
+
+def _cc_local_date(ts: str) -> str:
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
+    except ValueError:
+        return ts[:10]
+
+
+def _cc_read_new(path: str, st: dict) -> None:
+    pos = st["offset"]
+    with open(path, "rb") as fh:
+        fh.seek(pos)
+        for line in fh:
+            if not line.endswith(b"\n"):
+                break  # 還沒寫完的最後一行,下次再讀
+            pos += len(line)
+            if b'"usage"' in line and b'"assistant"' in line:
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if o.get("type") != "assistant":
+                    continue
+                m = o.get("message") or {}
+                usage = m.get("usage")
+                if not usage:
+                    continue
+                mid = m.get("id") or o.get("requestId")
+                if mid:
+                    if mid in _cc_msg_owner:
+                        continue
+                    _cc_msg_owner[mid] = path
+                tok = _cc_tokens(usage)
+                if not any(tok):
+                    continue
+                ts = o.get("timestamp") or ""
+                a = st["agg"].setdefault((_cc_local_date(ts), m.get("model") or "unknown"), [0, 0, 0, 0, 0])
+                a[0] += 1
+                for i in range(4):
+                    a[i + 1] += tok[i]
+                if ts:
+                    st["first"] = min(st["first"] or ts, ts)
+                    st["last"] = max(st["last"], ts)
+                if not st["cwd"] and o.get("cwd") and not o.get("isSidechain"):
+                    st["cwd"] = o["cwd"]
+            elif not st["first_prompt"] and b'"type":"user"' in line:
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if o.get("isMeta") or o.get("isSidechain"):
+                    continue
+                c = (o.get("message") or {}).get("content")
+                texts = [c] if isinstance(c, str) else [
+                    b.get("text", "") for b in (c or []) if isinstance(b, dict) and b.get("type") == "text"]
+                for t in texts:
+                    t = " ".join(t.split())
+                    if t and not t.startswith("<") and not t.startswith("Caveat:"):
+                        st["first_prompt"] = t[:60]
+                        break
+            elif b'"custom-title"' in line or b'"ai-title"' in line:
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if o.get("type") == "custom-title" and o.get("customTitle"):
+                    st["custom_title"] = o["customTitle"]
+                elif o.get("type") == "ai-title" and o.get("aiTitle"):
+                    st["ai_title"] = o["aiTitle"]
+    st["offset"] = pos
+
+
+def _cc_desktop_titles() -> dict[str, str]:
+    """桌面版側欄看到的 session 名稱,對應到 CLI session id(含接續前的舊 id)。"""
+    titles: dict[str, str] = {}
+    for f in CLAUDE_DESKTOP_DATA.glob("*/claude-code-sessions/*/*/local_*.json"):
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not d.get("title"):
+            continue
+        for sid in [d.get("cliSessionId"), *(d.get("priorCliSessionIds") or [])]:
+            if sid:
+                titles[sid] = d["title"]
+    return titles
 
 
 def get_claude_token_usage() -> dict:
-    """從 Claude Desktop 的 audit.jsonl 集合解析 token 用量。
+    """從 Claude Code 對話紀錄統計 token 用量:每日、每個 model、每個 session。
 
-    重點:
-      - 只讀,不寫,不註冊任何背景任務
-      - cache 策略:60 秒內直接 return,超過才檢查 mtime 簽章,簽章一樣也直接 return
-      - 真正解析只發生在「有新 audit log 寫入」之後第一次 /api/claude-usage 呼叫
+    HTTP server 是單執行緒,第一次全量解析要 10~20 秒,所以丟背景跑、先回 loading;
+    之後只讀新增的部分(< 1 秒),直接在請求裡做。
     """
-    global _claude_usage_cache, _claude_usage_cache_sig, _claude_usage_cache_time
+    global _cc_loading
+    if not CLAUDE_PROJECTS_ROOT.is_dir():
+        return {"per_day": [], "per_model": {}, "totals": {}, "sessions": [],
+                "files_found": 0, "note": f"找不到 {CLAUDE_PROJECTS_ROOT}"}
+    if _cc_result is None:
+        with _cc_loading_lock:
+            if not _cc_loading:
+                _cc_loading = True
+                threading.Thread(target=_cc_refresh, daemon=True, name="claude-usage").start()
+        return {"loading": True}
+    if time.time() - _cc_result_time >= CLAUDE_USAGE_CACHE_TTL_SEC:
+        _cc_refresh()
+    return _cc_result
 
-    audit_root, debug = _find_claude_audit_root()
-    if audit_root is None:
-        return {"per_day": [], "per_model": {}, "totals": {},
-                "files_found": 0, "note": "Claude Desktop audit folder not found",
-                "debug": debug}
 
+def _cc_refresh() -> None:
+    global _cc_result, _cc_result_time, _cc_loading
+    with _cc_lock:
+        try:
+            _cc_refresh_locked()
+        except Exception:
+            log.exception("Claude usage parse failed")
+            _cc_result_time = time.time()  # 失敗也等一個 TTL 再試,不要每個請求都重跑
+        finally:
+            _cc_loading = False
+
+
+def _cc_refresh_locked() -> None:
+    global _cc_result, _cc_result_time
     now = time.time()
-    if _claude_usage_cache and (now - _claude_usage_cache_time) < CLAUDE_USAGE_CACHE_TTL_SEC:
-        return _claude_usage_cache
+    t0 = time.perf_counter()
+    # 舊檔先讀:被複製的舊對話會算在原本的 session,不會算到接續出來的新檔
+    stats = []
+    for p in CLAUDE_PROJECTS_ROOT.rglob("*.jsonl"):
+        try:
+            stats.append((p, p.stat()))
+        except OSError:
+            continue  # 列出來之後剛好被刪掉
+    stats.sort(key=lambda x: x[1].st_mtime)
+    found_set = {str(p) for p, _ in stats}
+    stale = {p for p in _cc_files if p not in found_set}
+    for p, ps in stats:
+        if str(p) in _cc_files and ps.st_size < _cc_files[str(p)]["offset"]:
+            stale.add(str(p))  # 檔案被改寫過,整個重讀
+    if stale:
+        for mid in [k for k, v in _cc_msg_owner.items() if v in stale]:
+            del _cc_msg_owner[mid]
+        for sp in stale:
+            _cc_files.pop(sp, None)
+    for p, ps in stats:
+        sp = str(p)
+        size = ps.st_size
+        st = _cc_files.get(sp)
+        if st is None:
+            st = _cc_files[sp] = {"offset": 0, "session": _cc_session_of(p), "agg": {},
+                                  "custom_title": "", "ai_title": "", "first_prompt": "",
+                                  "cwd": "", "first": "", "last": ""}
+        if size > st["offset"]:
+            try:
+                _cc_read_new(sp, st)
+            except OSError:
+                log.exception(f"Claude transcript read failed: {sp}")
 
-    try:
-        files = list(audit_root.rglob("audit.jsonl"))
-    except Exception as e:
-        return {"per_day": [], "per_model": {}, "totals": {}, "files_found": 0,
-                "note": f"rglob failed: {e!r}", "debug": debug}
-
-    sig = tuple((str(f), f.stat().st_mtime) for f in sorted(files, key=str))
-    if sig == _claude_usage_cache_sig and _claude_usage_cache:
-        _claude_usage_cache_time = now
-        return _claude_usage_cache
-
+    desktop_titles = _cc_desktop_titles()
+    zero = lambda: dict.fromkeys(_CC_FIELDS, 0)
     per_day: dict[str, dict] = {}
     per_model: dict[str, dict] = {}
-    total = {"calls": 0, "input": 0, "output": 0, "cache_create": 0, "cache_read": 0}
-
-    def _zero():
-        return {"calls": 0, "input": 0, "output": 0, "cache_create": 0, "cache_read": 0}
-
-    for f in files:
-        try:
-            with open(f, "r", encoding="utf-8", errors="ignore") as fh:
-                for line in fh:
-                    if "input_tokens" not in line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    msg = obj.get("message") or {}
-                    usage = msg.get("usage")
-                    if not usage:
-                        continue
-                    ts = obj.get("_audit_timestamp", "")
-                    if not ts:
-                        continue
-                    date = ts[:10]
-                    model = msg.get("model") or "unknown"
-                    i  = int(usage.get("input_tokens") or 0)
-                    o  = int(usage.get("output_tokens") or 0)
-                    cc = int(usage.get("cache_creation_input_tokens") or 0)
-                    cr = int(usage.get("cache_read_input_tokens") or 0)
-
-                    d = per_day.setdefault(date, _zero())
-                    d["calls"] += 1; d["input"] += i; d["output"] += o
-                    d["cache_create"] += cc; d["cache_read"] += cr
-
-                    m = per_model.setdefault(model, _zero())
-                    m["calls"] += 1; m["input"] += i; m["output"] += o
-                    m["cache_create"] += cc; m["cache_read"] += cr
-
-                    total["calls"] += 1; total["input"] += i; total["output"] += o
-                    total["cache_create"] += cc; total["cache_read"] += cr
-        except Exception:
-            log.exception(f"audit.jsonl parse failed: {f}")
+    totals = zero()
+    sessions: dict[str, dict] = {}
+    for sp, st in _cc_files.items():
+        if not st["agg"]:
             continue
+        s = sessions.setdefault(st["session"], {
+            **zero(), "id": st["session"], "custom_title": "", "ai_title": "", "first_prompt": "",
+            "cwd": "", "first": "", "last": "", "_model_out": {}})
+        is_main = Path(sp).stem == st["session"]
+        for k in ("custom_title", "ai_title", "first_prompt", "cwd"):
+            if st[k] and (is_main or not s[k]):
+                s[k] = st[k]
+        s["first"] = min(filter(None, [s["first"], st["first"]]), default="")
+        s["last"] = max(s["last"], st["last"])
+        for (date, model), a in st["agg"].items():
+            for bucket in (per_day.setdefault(date, zero()), per_model.setdefault(model, zero()), totals, s):
+                for i, k in enumerate(_CC_FIELDS):
+                    bucket[k] += a[i]
+            s["_model_out"][model] = s["_model_out"].get(model, 0) + a[2]
 
-    result = {
-        "per_day": sorted(
-            [dict(date=k, **v) for k, v in per_day.items()],
-            key=lambda r: r["date"],
-        ),
+    # 在暫存資料夾跑的是排程腳本叫起來的 claude -p,合併成一列
+    temp_dir = os.path.normcase(os.environ.get("TEMP") or str(Path.home() / "AppData" / "Local" / "Temp"))
+    out_sessions = []
+    auto = None
+    for s in sessions.values():
+        mo = s.pop("_model_out")
+        s["model"] = max(mo, key=mo.get) if mo else ""
+        s["title"] = (desktop_titles.get(s["id"]) or s["custom_title"] or s["ai_title"]
+                      or s["first_prompt"] or "(未命名)")
+        for k in ("custom_title", "ai_title", "first_prompt"):
+            del s[k]
+        if s["cwd"] and os.path.normcase(s["cwd"]).startswith(temp_dir):
+            if auto is None:
+                auto = {**zero(), "id": "auto", "cwd": s["cwd"], "first": s["first"],
+                        "last": s["last"], "model": s["model"], "runs": 0}
+            for k in _CC_FIELDS:
+                auto[k] += s[k]
+            auto["runs"] += 1
+            auto["first"] = min(filter(None, [auto["first"], s["first"]]), default="")
+            auto["last"] = max(auto["last"], s["last"])
+            continue
+        out_sessions.append(s)
+    if auto:
+        auto["title"] = f"背景自動執行({auto.pop('runs')} 次)"
+        out_sessions.append(auto)
+    out_sessions.sort(key=lambda r: r["last"], reverse=True)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000)
+    _cc_result = {
+        "per_day": sorted([dict(date=k, **v) for k, v in per_day.items()], key=lambda r: r["date"]),
         "per_model": per_model,
-        "totals": total,
-        "files_found": len(files),
+        "totals": totals,
+        "sessions": out_sessions,
+        "files_found": len(stats),
     }
-    _claude_usage_cache = result
-    _claude_usage_cache_sig = sig
-    _claude_usage_cache_time = now
-    log.info(f"📊 Claude usage parsed: {total['calls']} calls, "
-             f"{(total['input']+total['output']+total['cache_create']+total['cache_read'])/1_000_000:.1f} M tokens")
-    return result
+    _cc_result_time = now
+    if elapsed_ms > 1000:
+        log.info(f"📊 Claude usage: {len(stats)} transcripts, {len(out_sessions)} sessions, "
+                 f"{totals['calls']} replies, parsed in {elapsed_ms} ms")
 
 
 # Auto-calibrating boost-clock max: tracks highest observed CPU clock for freq weighting.

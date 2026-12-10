@@ -306,7 +306,7 @@
     </div>
     <div id="claudeUsageArea" style="display:none;">
       <div style="font-size:.72rem; color:var(--text-dim); margin-bottom:8px;">
-        從 Claude Desktop audit.jsonl 解析 · 累積至今每筆 API 呼叫的 token 用量
+        從 Claude Code 對話紀錄（.claude\projects）解析 · 每則回覆的 token 用量，同一則回覆只算一次 · 日期依本機時區
       </div>
       <div style="display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-bottom:14px;" id="claudeUsageSummary"></div>
       <div class="chart-canvas-box" style="height:280px;"><canvas id="claudeUsageChart"></canvas></div>
@@ -325,6 +325,29 @@
             <th>合計</th>
           </tr></thead>
           <tbody id="claudeUsageModelBody"></tbody>
+        </table>
+      </div>
+      <div style="display:flex; align-items:center; justify-content:space-between; margin:18px 0 6px 0;">
+        <div style="font-size:.72rem; color:var(--text-secondary); font-weight:600;" id="claudeSessionHeading">💬 每個 Session 用量</div>
+        <div class="compare-toggle" style="margin-bottom:0;">
+          <span class="label">排序</span>
+          <button id="ccSort_last" class="active" onclick="setClaudeSessionSort('last')">最近使用</button>
+          <button id="ccSort_total" onclick="setClaudeSessionSort('total')">用量最多</button>
+        </div>
+      </div>
+      <div class="log-box" style="max-height:460px;">
+        <table>
+          <thead><tr>
+            <th>最後活動</th>
+            <th>Session</th>
+            <th>Model</th>
+            <th>回覆數</th>
+            <th>Output</th>
+            <th>Cache 建</th>
+            <th>Cache 讀</th>
+            <th>合計</th>
+          </tr></thead>
+          <tbody id="claudeUsageSessionBody"></tbody>
         </table>
       </div>
     </div>
@@ -682,10 +705,25 @@
   };
 
   // ---------- Claude usage 渲染 ----------
+  // server 第一次要把所有對話紀錄讀過一遍(10~20 秒),期間回 {loading:true},這裡每 3 秒再問一次
+  let claudeUsageRetry = null;
   async function fetchClaudeUsage(){
+    clearTimeout(claudeUsageRetry);
     try {
       const resp = await fetch(apiUrl('/api/claude-usage'));
-      if (resp.ok) allClaudeUsage = await resp.json();
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data.loading) {
+        if (!allClaudeUsage) {
+          document.getElementById('claudeUsageSummary').innerHTML =
+            '<div style="grid-column:1/-1; color:var(--text-dim); font-size:.8rem; padding:10px 0;">⏳ 第一次讀取所有 Claude 對話紀錄，約需 10～20 秒…</div>';
+        }
+        claudeUsageRetry = setTimeout(() => {
+          if (currentTab === 'claude_usage') fetchClaudeUsage().then(updateClaudeUsageView);
+        }, 3000);
+        return;
+      }
+      allClaudeUsage = data;
     } catch (e) { /* silent */ }
   }
 
@@ -703,7 +741,7 @@
     // 「實際算錢的」= input + output + cache_create;cache_read 比較便宜分開放
     const billable = (tot.input||0) + (tot.output||0) + (tot.cache_create||0);
     const cards = [
-      { label: 'API 呼叫', value: (tot.calls||0).toLocaleString(), sub: allClaudeUsage.files_found + ' 個 audit 檔', color: 'var(--blue)' },
+      { label: '回覆數', value: (tot.calls||0).toLocaleString(), sub: (allClaudeUsage.sessions||[]).length + ' 個 session', color: 'var(--blue)' },
       { label: '實算 tokens', value: fmtTokens(billable), sub: 'input + output + cache 建', color: 'var(--orange)' },
       { label: 'Cache read', value: fmtTokens(tot.cache_read||0), sub: '吃便宜的快取次數', color: 'var(--green)' },
       { label: '全部加總', value: fmtTokens(billable + (tot.cache_read||0)), sub: 'including cache reads', color: 'var(--purple)' },
@@ -764,6 +802,50 @@
         <td style="color:var(--yellow)">${fmtTokens(m.cache_create)}</td>
         <td style="color:var(--lime)">${fmtTokens(m.cache_read)}</td>
         <td style="color:var(--purple); font-weight:700">${fmtTokens(sum)}</td>
+      </tr>`;
+    }).join('');
+
+    renderClaudeSessions();
+  }
+
+  // ---------- 每個 session 的用量表 ----------
+  let claudeSessionSort = 'last';
+  function setClaudeSessionSort(m){
+    claudeSessionSort = m;
+    ['last','total'].forEach(k => document.getElementById('ccSort_' + k).classList.toggle('active', k === m));
+    renderClaudeSessions();
+  }
+
+  function escHtml(s){
+    return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+
+  function renderClaudeSessions(){
+    const tbody = document.getElementById('claudeUsageSessionBody');
+    if (!tbody || !allClaudeUsage) return;
+    const total = s => s.input + s.output + s.cache_create + s.cache_read;
+    const rows = (allClaudeUsage.sessions || []).slice();
+    if (claudeSessionSort === 'total') rows.sort((a,b) => total(b) - total(a));
+    document.getElementById('claudeSessionHeading').textContent = `💬 每個 Session 用量（${rows.length} 個）`;
+    const fmtTime = iso => {
+      if (!iso) return '';
+      const d = new Date(iso), p = n => String(n).padStart(2,'0');
+      return `${d.getFullYear()}/${p(d.getMonth()+1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    };
+    tbody.innerHTML = rows.map(s => {
+      const folder = (s.cwd || '').split(/[\\/]/).filter(Boolean).pop() || '';
+      return `<tr>
+        <td style="color:var(--text-secondary); white-space:nowrap">${fmtTime(s.last)}</td>
+        <td style="max-width:320px">
+          <div style="color:var(--text-primary); font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${escHtml(s.title)}</div>
+          <div style="color:var(--text-dim); font-size:.68rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${escHtml(folder)}</div>
+        </td>
+        <td style="color:var(--text-secondary); white-space:nowrap">${escHtml((s.model||'').replace(/^claude-/, ''))}</td>
+        <td style="color:var(--blue)">${s.calls.toLocaleString()}</td>
+        <td style="color:var(--orange)">${fmtTokens(s.output)}</td>
+        <td style="color:var(--yellow)">${fmtTokens(s.cache_create)}</td>
+        <td style="color:var(--lime)">${fmtTokens(s.cache_read)}</td>
+        <td style="color:var(--purple); font-weight:700">${fmtTokens(total(s))}</td>
       </tr>`;
     }).join('');
   }
@@ -1017,7 +1099,7 @@
       return;
     }
 
-    // Claude usage tab：從 audit.jsonl 拉 token 用量(on-demand,server 端有 60s cache)
+    // Claude usage tab：從 Claude Code 對話紀錄拉 token 用量(on-demand,server 端有 60s cache)
     if (def.isClaudeUsage) {
       canvasBox.style.display = 'none';
       heatArea.style.display = 'none';
