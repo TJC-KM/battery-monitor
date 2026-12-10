@@ -104,7 +104,7 @@ LAN URL 只在同一個區網內可用。若要從外面或別的網路看，建
 ```
 battery_monitor.py    主程式（採樣 + HTTP server）
 dashboard.html        儀表板前端（被 / 路徑直接 serve）
-battery_log.csv       採樣資料（不進版控）
+battery_log.csv       採樣資料（不進版控；每天備份到 Google Drive 06. 生活\BatteryMonitor備份）
 auth_token.txt        驗證 token（首次執行自動產生；勿提交）
 battery_monitor.log   執行日誌（rotating）
 start_monitor.vbs     背景啟動

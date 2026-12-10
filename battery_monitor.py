@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import smtplib
 import socket
 import ssl
@@ -52,6 +53,8 @@ _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SCRIPT_DIR = Path(__file__).parent
 CSV_FILE = SCRIPT_DIR / "battery_log.csv"
 APP_CSV_FILE = SCRIPT_DIR / "app_log.csv"
+# 採樣資料不進版控,每天備份一份到 Google Drive(覆蓋成最新,舊版本靠 Google Drive 的版本紀錄)
+DATA_BACKUP_DIR = Path(r"G:\我的雲端硬碟\06. 生活\BatteryMonitor備份")
 DASHBOARD_FILE = SCRIPT_DIR / "dashboard.html"
 TOKEN_FILE = SCRIPT_DIR / "auth_token.txt"
 LOG_FILE = SCRIPT_DIR / "battery_monitor.log"
@@ -1249,6 +1252,42 @@ def init_csv():
         writer.writerows(rows)
     log.info(f"CSV schema migrated, added columns: {', '.join(missing)}")
 
+_backup_done_date = None
+_backup_warned_date = None
+
+
+def maybe_backup_data() -> None:
+    """每天第一次採樣時把 CSV 複製到 Google Drive。
+
+    在採樣 loop 裡跑,跟寫 CSV 同一條執行緒,不會複製到寫一半的檔案。
+    G: 還沒掛上(剛開機、Google Drive 沒開)就下一分鐘再試,當天只記一次 log。
+    """
+    global _backup_done_date, _backup_warned_date
+    today = datetime.now().date()
+    if _backup_done_date == today:
+        return
+    try:
+        if not DATA_BACKUP_DIR.parent.is_dir():
+            raise FileNotFoundError(f"找不到 {DATA_BACKUP_DIR.parent}")
+        DATA_BACKUP_DIR.mkdir(exist_ok=True)
+        marker = DATA_BACKUP_DIR / CSV_FILE.name
+        # 今天已經備份過(例如程式重啟)就不再複製
+        if marker.exists() and datetime.fromtimestamp(marker.stat().st_mtime).date() == today:
+            _backup_done_date = today
+            return
+        for src in (CSV_FILE, APP_CSV_FILE):
+            if src.exists():
+                tmp = DATA_BACKUP_DIR / (src.name + ".tmp")
+                shutil.copyfile(src, tmp)  # 先寫暫存檔再換名,雲端不會同步到複製一半的檔案
+                os.replace(tmp, DATA_BACKUP_DIR / src.name)
+        _backup_done_date = today
+        log.info(f"💾 採樣資料已備份到 {DATA_BACKUP_DIR}")
+    except OSError as e:
+        if _backup_warned_date != today:
+            _backup_warned_date = today
+            log.warning(f"採樣資料備份失敗,之後每分鐘重試: {e}")
+
+
 def append_csv(info: dict):
     with open(CSV_FILE, "a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_HEADERS)
@@ -1548,6 +1587,8 @@ def monitor_loop(interval: int):
             maybe_send_low_battery_alert(info)
             # 高電量 email 提醒(充到 90% 一封,拔電或掉到 85% 才 reset)
             maybe_send_high_battery_alert(info)
+            # 每天備份一次 CSV 到 Google Drive
+            maybe_backup_data()
             # 累積 SoC platform W → 給 app snapshot 算 rolling 平均(避免抓到瞬間 idle)
             global _app_sample_counter, _soc_w_sum, _soc_w_count
             if info["cpu_platform_w"] > 0:
