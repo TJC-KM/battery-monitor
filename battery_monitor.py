@@ -850,7 +850,7 @@ _CC_FIELDS = ("calls", "input", "output", "cache_create", "cache_read")
 _cc_lock = threading.Lock()
 _cc_files: dict[str, dict] = {}     # 每個對話紀錄檔:讀到哪、標題、資料夾
 _cc_seen: set[str] = set()          # 帳本裡已經有的回覆 id
-_cc_agg: dict[tuple, list] = {}     # (本機日期, session, model) -> [calls, input, output, cache_create, cache_read]
+_cc_agg: dict[tuple, list] = {}     # (本機日期 + 小時, session, model) -> [calls, input, output, cache_create, cache_read]
 _cc_span: dict[str, list] = {}      # session -> [第一則時間, 最後一則時間](UTC ISO)
 _cc_meta: dict[str, dict] = {}      # session -> {"title", "cwd"},存在 CLAUDE_SESSIONS_FILE
 _cc_pending: list[list] = []        # 新發現、還沒寫進帳本的回覆
@@ -874,16 +874,17 @@ def _cc_tokens(usage: dict) -> list[int]:
     return [sum(int(x.get(k) or 0) for x in src) for k in _CC_TOKEN_KEYS]
 
 
-def _cc_local_date(ts: str) -> str:
+def _cc_local_hour(ts: str) -> str:
+    """紀錄裡是 UTC,換成本機的 'YYYY-MM-DD HH'"""
     try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H")
     except ValueError:
-        return ts[:10]
+        return ts[:13].replace("T", " ")
 
 
 def _cc_add(mid: str, ts: str, session: str, model: str, tok: list[int]) -> None:
     _cc_seen.add(mid)
-    a = _cc_agg.setdefault((_cc_local_date(ts), session, model), [0, 0, 0, 0, 0])
+    a = _cc_agg.setdefault((_cc_local_hour(ts), session, model), [0, 0, 0, 0, 0])
     a[0] += 1
     for i in range(4):
         a[i + 1] += tok[i]
@@ -1017,7 +1018,7 @@ def _cc_desktop_titles() -> dict[str, str]:
 
 
 def get_claude_token_usage() -> dict:
-    """Claude Code 用量明細:每個 (本機日期, session, model) 一列,儀表板自己依日期範圍 / session 加總。
+    """Claude Code 用量明細:每個 (本機日期 + 小時, session, model) 一列,儀表板自己依期間 / session 加總。
 
     HTTP server 是單執行緒,第一次要把帳本和所有對話紀錄讀過一遍(10~20 秒),所以丟背景跑、
     先回 loading;之後只讀新增的部分(< 1 秒),直接在請求裡做。
@@ -1105,7 +1106,7 @@ def _cc_refresh_locked() -> None:
     sessions: dict[str, dict] = {}
     rows_acc: dict[tuple, list] = {}
     auto_runs: set[str] = set()
-    for (date, sid, model), a in _cc_agg.items():
+    for (hour, sid, model), a in _cc_agg.items():
         meta = _cc_meta.get(sid, {})
         cwd = meta.get("cwd", "")
         oid = "auto" if cwd and os.path.normcase(cwd).startswith(temp_dir) else sid
@@ -1124,7 +1125,7 @@ def _cc_refresh_locked() -> None:
         for i, k in enumerate(_CC_FIELDS):
             s[k] += a[i]
         s["_mo"][model] = s["_mo"].get(model, 0) + a[2]
-        r = rows_acc.setdefault((date, oid, model), [0, 0, 0, 0, 0])
+        r = rows_acc.setdefault((hour, oid, model), [0, 0, 0, 0, 0])
         for i in range(5):
             r[i] += a[i]
     if "auto" in sessions:
@@ -1141,7 +1142,7 @@ def _cc_refresh_locked() -> None:
     _cc_result = {
         "sessions": out_sessions,
         "models": models,
-        # 每列 [本機日期, session 索引, model 索引, calls, input, output, cache_create, cache_read]
+        # 每列 ['YYYY-MM-DD HH'(本機), session 索引, model 索引, calls, input, output, cache_create, cache_read]
         "rows": sorted([d, s_idx[oid], m_idx[m], *a] for (d, oid, m), a in rows_acc.items()),
         "files_found": len(stats),
         "ledger_replies": len(_cc_seen),

@@ -311,7 +311,7 @@
     </div>
     <div id="claudeUsageArea" style="display:none;">
       <div style="font-size:.72rem; color:var(--text-dim); margin-bottom:8px;">
-        從 Claude Code 對話紀錄解析，每則回覆只算一次並記進帳本（Claude Code 之後清掉舊紀錄，數字也不會少）· 期間用上方的範圍按鈕 · 日期依本機時區
+        從 Claude Code 對話紀錄解析，每則回覆只算一次並記進帳本（Claude Code 之後清掉舊紀錄，數字也不會少）· 期間用上方的範圍按鈕（這個分頁自己記，預設 30 天）· 時間依本機時區
       </div>
       <div class="compare-toggle" style="margin-bottom:10px; flex-wrap:wrap;">
         <span class="label">Session</span>
@@ -320,7 +320,8 @@
         <span id="claudeSessionInfo" style="color:var(--text-dim);"></span>
         <span style="flex:1;"></span>
         <span class="label">單位</span>
-        <button id="ccUnit_day" class="active" onclick="setClaudeUnit('day')">日</button>
+        <button id="ccUnit_hour" onclick="setClaudeUnit('hour')">時</button>
+        <button id="ccUnit_day" onclick="setClaudeUnit('day')">日</button>
         <button id="ccUnit_month" onclick="setClaudeUnit('month')">月</button>
       </div>
       <div style="display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-bottom:14px;" id="claudeUsageSummary"></div>
@@ -416,6 +417,8 @@
   const HIDE_APP_NAMES = new Set(['system idle process','idle','system','memory compression','registry','secure system']);
   let currentRange = '1d';
   let customFrom = null, customTo = null;
+  // Claude 用量分頁的期間跟其他分頁分開記(那邊預設 30 天),切過去時互換;這裡放「另一邊」的
+  let otherRange = { r: '30d', from: null, to: null };
   let currentTab = 'battery';
   let compareMode = 'week';  // 'week' = 上週同日,'yesterday' = 前一天
   const APP_INTERVAL_MIN = 30;  // 跟 battery_monitor.py APP_SNAPSHOT_EVERY_N_SAMPLES × 60s 對齊
@@ -470,7 +473,12 @@
   }
 
   // ---------- range / filter ----------
-  function getRangeBounds(){
+  function getRangeBounds(){ return rangeBounds(currentRange, customFrom, customTo); }
+  // 功耗拆解圖每個分頁都看得到,一律照其他分頁的期間(不受 Claude 用量分頁的期間影響)
+  function powerRangeBounds(){
+    return currentTab === 'claude_usage' ? rangeBounds(otherRange.r, otherRange.from, otherRange.to) : getRangeBounds();
+  }
+  function rangeBounds(currentRange, customFrom, customTo){
     if(currentRange==='custom' && customFrom && customTo){
       return { min: new Date(customFrom+'T00:00:00').getTime(),
                max: new Date(customTo+'T23:59:59.999').getTime() };
@@ -754,11 +762,12 @@
   }
 
   // ---------- Claude 用量:依日期範圍 + session 篩選,日 / 月切換 ----------
-  // 後端給一張明細表 rows:[本機日期, session 索引, model 索引, calls, input, output, cache_create, cache_read],
-  // 這裡依目前條件加總。期間用上方的範圍按鈕(「全部」只在這個分頁出現)。
+  // 後端給一張明細表 rows:['YYYY-MM-DD HH'(本機), session 索引, model 索引, calls, input, output, cache_create, cache_read],
+  // 這裡依目前條件加總。期間用上方的範圍按鈕(「全部」只在這個分頁出現,期間跟其他分頁分開記)。
   let claudeSessionFilter = '';   // '' = 全部
   let claudeSessionOptionsKey = '';
-  let claudeUnit = 'day';         // 'day' | 'month'
+  let claudeUnitPick = null;      // 'hour' | 'day' | 'month';null = 依期間自動,換期間就回到自動
+  const CC_UNIT_NAME = { hour: '小時', day: '天', month: '月' };
   const CC_FIELDS = ['calls','input','output','cache_create','cache_read'];
   const ccZero = () => ({ calls:0, input:0, output:0, cache_create:0, cache_read:0 });
   const ccAdd = (b, r) => { CC_FIELDS.forEach((k, i) => { b[k] += r[3 + i]; }); return b; };
@@ -770,14 +779,45 @@
     return `${t.getFullYear()}/${p(t.getMonth()+1)}/${p(t.getDate())}`;
   };
 
+  // 圖的單位:使用者沒選就依期間 — 3 天內每小時、3 個月內每天,再長(含「全部」)每月
+  function ccUnit(){
+    if (claudeUnitPick) return claudeUnitPick;
+    if (currentRange === 'all') return 'month';
+    const {min, max} = getRangeBounds(), days = (max - min) / 864e5;
+    return days <= 3.01 ? 'hour' : days <= 92 ? 'day' : 'month';
+  }
+  const ccKey = (k, unit) => unit === 'hour' ? k : k.slice(0, unit === 'day' ? 10 : 7);
+
+  // 期間內每個時段都列出來,沒用到的就空著,才看得出哪幾天、幾點在用
+  function ccSlots(unit, from, to){
+    const p = n => String(n).padStart(2, '0'), WD = '日一二三四五六', out = [];
+    const d = new Date(from);
+    if (unit === 'month') { d.setDate(1); d.setHours(0, 0, 0, 0); }
+    else if (unit === 'day') d.setHours(0, 0, 0, 0);
+    else d.setMinutes(0, 0, 0);
+    const oneDay = unit === 'hour' && new Date(to).toDateString() === d.toDateString();
+    while (d.getTime() <= to && out.length < 5000) {
+      const Y = d.getFullYear(), M = p(d.getMonth() + 1), D = p(d.getDate()), H = p(d.getHours());
+      if (unit === 'month')    out.push({ key: `${Y}-${M}`, label: `${Y}/${M}`, title: `${Y} 年 ${+M} 月` });
+      else if (unit === 'day') out.push({ key: `${Y}-${M}-${D}`, label: `${M}/${D}`, title: `${Y}/${M}/${D}（${WD[d.getDay()]}）` });
+      else out.push({ key: `${Y}-${M}-${D} ${H}`, label: oneDay ? `${H}:00` : `${M}/${D} ${H}:00`,
+                      title: `${Y}/${M}/${D}（${WD[d.getDay()]}）${H}:00～${H}:59` });
+      if (unit === 'month') d.setMonth(d.getMonth() + 1);
+      else if (unit === 'day') d.setDate(d.getDate() + 1);
+      else d.setHours(d.getHours() + 1);
+    }
+    return out;
+  }
+
   function claudeView(){
     const u = allClaudeUsage, sessions = u.sessions || [], models = u.models || [];
-    const {min, max} = getRangeBounds();
+    const {min, max} = getRangeBounds(), unit = ccUnit();
     const sel = claudeSessionFilter ? sessions.findIndex(s => s.id === claudeSessionFilter) : -1;
     if (sel < 0) claudeSessionFilter = '';   // 選的 session 不見了就回到全部
     const totals = ccZero(), buckets = {}, perModel = {}, perSession = {}, days = new Set();
+    let first = Infinity;
     for (const r of (u.rows || [])) {
-      const t = new Date(r[0] + 'T00:00:00').getTime();
+      const t = new Date(r[0].slice(0, 10) + 'T' + (r[0].slice(11, 13) || '00') + ':00:00').getTime();
       if (t < min || t > max) continue;
       // session 表只受期間影響,不受 session 篩選影響
       const ps = perSession[r[1]] ||= { ...ccZero(), mo: {} };
@@ -785,16 +825,20 @@
       ps.mo[r[2]] = (ps.mo[r[2]] || 0) + r[5];
       if (sel >= 0 && r[1] !== sel) continue;
       ccAdd(totals, r);
-      ccAdd(buckets[claudeUnit === 'month' ? r[0].slice(0, 7) : r[0]] ||= ccZero(), r);
+      ccAdd(buckets[ccKey(r[0], unit)] ||= ccZero(), r);
       ccAdd(perModel[models[r[2]]] ||= ccZero(), r);
-      days.add(r[0]);
+      days.add(r[0].slice(0, 10));
+      if (t < first) first = t;
     }
     const sessionRows = Object.entries(perSession).map(([i, v]) => {
       const top = Object.keys(v.mo).reduce((a, b) => v.mo[a] >= v.mo[b] ? a : b);  // 這段期間輸出最多的 model
       return { ...sessions[i], ...v, model: models[top] };
     });
-    return { session: sel >= 0 ? sessions[sel] : null, totals, days: days.size,
-             buckets: Object.keys(buckets).sort().map(k => ({ label: k, ...buckets[k] })),
+    // 「全部」從第一筆開始;其他期間照範圍,但不畫到未來
+    const from = currentRange === 'all' ? first : min, to = Math.min(max, Date.now());
+    const slots = from <= to ? ccSlots(unit, from, to) : [];
+    return { session: sel >= 0 ? sessions[sel] : null, totals, days: days.size, unit,
+             buckets: slots.map(sl => ({ ...sl, ...(buckets[sl.key] || ccZero()) })),
              perModel, sessionRows };
   }
 
@@ -805,8 +849,7 @@
   }
 
   function setClaudeUnit(u){
-    claudeUnit = u;
-    ['day','month'].forEach(k => document.getElementById('ccUnit_' + k).classList.toggle('active', k === u));
+    claudeUnitPick = u;
     updateClaudeUsageView();
   }
 
@@ -835,9 +878,10 @@
     if (!allClaudeUsage || !allClaudeUsage.rows) return;
     const view = claudeView();
     renderClaudeSessionSelect(view);
+    ['hour','day','month'].forEach(k => document.getElementById('ccUnit_' + k).classList.toggle('active', k === view.unit));
     if (currentTab === 'claude_usage') {
       document.getElementById('chartLegend').innerHTML =
-        `<span style="color:var(--text-dim)">堆疊柱 = 每${claudeUnit === 'month' ? '月' : '天'} token 量 · 期間用上方的範圍按鈕</span>`;
+        `<span style="color:var(--text-dim)">堆疊柱 = 每${CC_UNIT_NAME[view.unit]} token 量 · 期間用上方的範圍按鈕</span>`;
     }
     const tot = view.totals;
     const sumEl = document.getElementById('claudeUsageSummary');
@@ -872,12 +916,14 @@
         responsive: true, maintainAspectRatio: false,
         animation: { duration: 300 },
         interaction: { mode: 'index', intersect: false },
+        datasets: { bar: { maxBarThickness: 48 } },
         plugins: {
           legend: { display: true, position: 'top', align: 'start',
                     labels: { color: '#94a3b8', font:{size:11, family:'JetBrains Mono'}, boxWidth:10, boxHeight:10, padding:8 } },
           tooltip: { backgroundColor:'#1e293b', titleColor:'#e2e8f0', bodyColor:'#94a3b8',
                      borderColor:'#334155', borderWidth:1,
-                     callbacks: { label: ctx => ctx.dataset.label + ': ' + fmtTokens(ctx.parsed.y) } }
+                     callbacks: { title: items => bk[items[0].dataIndex].title + ' · ' + bk[items[0].dataIndex].calls.toLocaleString() + ' 則回覆',
+                                  label: ctx => ctx.dataset.label + ': ' + fmtTokens(ctx.parsed.y) } }
         },
         scales: {
           x: { stacked: true, grid: { color:'rgba(30,41,59,0.5)' },
@@ -1321,9 +1367,9 @@
     ticks:{color:'#475569', font:{family:'JetBrains Mono', size:10}}};
 
   function rebuildPowerChart(){
-    const f = filterByRange(allData);
+    const bounds = powerRangeBounds();
+    const f = allData.filter(d => { const t = new Date(d.timestamp).getTime(); return t >= bounds.min && t <= bounds.max; });
     const labels = f.map(d => new Date(d.timestamp));
-    const bounds = getRangeBounds();
     powerXScale.min = bounds.min; powerXScale.max = bounds.max;
     document.getElementById('powerLegend').innerHTML =
       '<span style="color:rgba(234,179,8,0.45)">┄ 電池流動 W (對照)</span> ' +
@@ -1353,11 +1399,17 @@
   }
 
   function setTab(t){
+    const wasClaude = currentTab === 'claude_usage';
     currentTab = t;
     document.querySelectorAll('.chart-tabs button').forEach(b=>b.classList.remove('active'));
     document.getElementById('tab'+t).classList.add('active');
     document.getElementById('btnall').style.display = t === 'claude_usage' ? '' : 'none';
-    if (t !== 'claude_usage' && currentRange === 'all') { setRange('1d'); return; }  // 「全部」只給 Claude 用量用(setRange 會重畫)
+    if ((t === 'claude_usage') !== wasClaude) {  // 進出 Claude 用量分頁:期間各記各的,互換
+      const cur = { r: currentRange, from: customFrom, to: customTo };
+      ({ r: currentRange, from: customFrom, to: customTo } = otherRange);
+      otherRange = cur;
+      showRangeButtons();
+    }
     rebuildChart();
   }
 
@@ -1429,23 +1481,25 @@
   }
 
   // ---------- range buttons ----------
-  function setRange(r){
-    currentRange=r; customFrom=null; customTo=null;
-    document.getElementById('dateFrom').value=''; document.getElementById('dateTo').value='';
+  function showRangeButtons(){
+    document.getElementById('dateFrom').value=customFrom||''; document.getElementById('dateTo').value=customTo||'';
     document.querySelectorAll('.range-bar button').forEach(b=>b.classList.remove('active'));
-    const el=document.getElementById('btn'+r); if(el) el.classList.add('active');
+    const el=document.getElementById(currentRange==='custom' ? 'btnCustom' : 'btn'+currentRange); if(el) el.classList.add('active');
+  }
+  function setRange(r){
+    currentRange=r; customFrom=null; customTo=null; claudeUnitPick=null;
+    showRangeButtons();
     rebuildChart();
-    rebuildPowerChart();
+    if (currentTab !== 'claude_usage') rebuildPowerChart();
   }
   function applyDateRange(){
     const f=document.getElementById('dateFrom').value, t=document.getElementById('dateTo').value;
     if(!f||!t){ alert('請選擇起始和結束日期'); return; }
     if(f>t){ alert('起始日期不能大於結束日期'); return; }
-    currentRange='custom'; customFrom=f; customTo=t;
-    document.querySelectorAll('.range-bar button').forEach(b=>b.classList.remove('active'));
-    document.getElementById('btnCustom').classList.add('active');
+    currentRange='custom'; customFrom=f; customTo=t; claudeUnitPick=null;
+    showRangeButtons();
     rebuildChart();
-    rebuildPowerChart();
+    if (currentTab !== 'claude_usage') rebuildPowerChart();
   }
 
   // ---------- parse ----------
