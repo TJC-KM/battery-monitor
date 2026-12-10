@@ -1030,26 +1030,27 @@ def _cc_refresh_locked() -> None:
             continue
         s = sessions.setdefault(st["session"], {
             **zero(), "id": st["session"], "custom_title": "", "ai_title": "", "first_prompt": "",
-            "cwd": "", "first": "", "last": "", "_model_out": {}})
+            "cwd": "", "first": "", "last": "", "_agg": {}})
         is_main = Path(sp).stem == st["session"]
         for k in ("custom_title", "ai_title", "first_prompt", "cwd"):
             if st[k] and (is_main or not s[k]):
                 s[k] = st[k]
         s["first"] = min(filter(None, [s["first"], st["first"]]), default="")
         s["last"] = max(s["last"], st["last"])
-        for (date, model), a in st["agg"].items():
+        for key, a in st["agg"].items():
+            date, model = key
             for bucket in (per_day.setdefault(date, zero()), per_model.setdefault(model, zero()), totals, s):
                 for i, k in enumerate(_CC_FIELDS):
                     bucket[k] += a[i]
-            s["_model_out"][model] = s["_model_out"].get(model, 0) + a[2]
+            sa = s["_agg"].setdefault(key, [0, 0, 0, 0, 0])
+            for i in range(5):
+                sa[i] += a[i]
 
     # 在暫存資料夾跑的是排程腳本叫起來的 claude -p,合併成一列
     temp_dir = os.path.normcase(os.environ.get("TEMP") or str(Path.home() / "AppData" / "Local" / "Temp"))
     out_sessions = []
     auto = None
     for s in sessions.values():
-        mo = s.pop("_model_out")
-        s["model"] = max(mo, key=mo.get) if mo else ""
         s["title"] = (desktop_titles.get(s["id"]) or s["custom_title"] or s["ai_title"]
                       or s["first_prompt"] or "(未命名)")
         for k in ("custom_title", "ai_title", "first_prompt"):
@@ -1057,9 +1058,13 @@ def _cc_refresh_locked() -> None:
         if s["cwd"] and os.path.normcase(s["cwd"]).startswith(temp_dir):
             if auto is None:
                 auto = {**zero(), "id": "auto", "cwd": s["cwd"], "first": s["first"],
-                        "last": s["last"], "model": s["model"], "runs": 0}
+                        "last": s["last"], "runs": 0, "_agg": {}}
             for k in _CC_FIELDS:
                 auto[k] += s[k]
+            for key, a in s["_agg"].items():
+                aa = auto["_agg"].setdefault(key, [0, 0, 0, 0, 0])
+                for i in range(5):
+                    aa[i] += a[i]
             auto["runs"] += 1
             auto["first"] = min(filter(None, [auto["first"], s["first"]]), default="")
             auto["last"] = max(auto["last"], s["last"])
@@ -1068,6 +1073,17 @@ def _cc_refresh_locked() -> None:
     if auto:
         auto["title"] = f"背景自動執行({auto.pop('runs')} 次)"
         out_sessions.append(auto)
+    # 儀表板選單 session 時用的明細;陣列順序同 _CC_FIELDS,比 dict 省一半以上的大小
+    for s in out_sessions:
+        days: dict[str, list] = {}
+        models: dict[str, list] = {}
+        for (date, model), a in s.pop("_agg").items():
+            for bucket in (days.setdefault(date, [0] * 5), models.setdefault(model, [0] * 5)):
+                for i in range(5):
+                    bucket[i] += a[i]
+        s["days"] = sorted([d, *v] for d, v in days.items())
+        s["models"] = models
+        s["model"] = max(models, key=lambda m: models[m][2]) if models else ""  # 輸出最多的 model
     out_sessions.sort(key=lambda r: r["last"], reverse=True)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000)
